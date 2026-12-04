@@ -25,7 +25,7 @@ def width(r):
 md["width_m"] = md.apply(width, axis=1)
 md["is_ramp"] = md.RDTYPE == 7
 md["is_route1"] = (md.RT_NUMBER == "1")
-cl = md[["STREETNAME", "RT_NUMBER", "RDTYPE", "NUM_LANES", "OPP_LANES", "width_m", "is_ramp", "is_route1", "ROUTE_DIRE", "geometry"]]
+cl = md[["STREETNAME", "RT_NUMBER", "RDTYPE", "OPERATION", "NUM_LANES", "OPP_LANES", "width_m", "is_ramp", "is_route1", "ROUTE_DIRE", "geometry"]]
 cl = cl.explode(index_parts=False)
 cl.to_file(WORK / "roads.gpkg", layer="centerlines")
 area = cl.buffer(cl.width_m / 2, cap_style="flat", join_style="round", quad_segs=4)

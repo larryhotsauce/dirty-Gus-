@@ -7,6 +7,7 @@ Run with the bpy module (pip install bpy==5.3.0, Python 3.13) or inside Blender:
 Produces out/saugus.blend, out/saugus.fbx and out/texture_<name>/*.jpg.
 AC conventions used:
   1ROAD_cX_Y   drivable asphalt (physics: ROAD)        1GRASS_cX_Y  terrain (physics: GRASS)
+  LINES_<color>_cX_Y  lane markings (visual only, 3 cm above the road)
   1ROAD_BRnnn  bridge decks, 1WALL_BRnnn_L/R parapets, BRIDGE_BRnnn_slab (visual only)
   1WALL_Bnnn   jersey barriers (physics: WALL)      1WALL_TOWNLINE_nn  invisible wall on the town line         AC_START_0 / AC_PIT_0 / AC_HOTLAP_START_0 / AC_TIME_0_L/R
 Every mesh is kept under 65k vertices (KN5 uses 16-bit indices)."""
@@ -35,6 +36,7 @@ ap.add_argument("--ramps", action="store_true", help="also place barriers on Rou
 ap.add_argument("--name", default="saugus")
 a = ap.parse_args(argv)
 MAXV = 60000
+DASH_M, GAP_M = 3.0, 9.0
 
 # ---------- data ----------
 town = gpd.read_file(WORK / "boundary.gpkg", layer="town").geometry.iloc[0]
@@ -120,13 +122,36 @@ def chunk_texture(name, bounds):
     Image.fromarray(np.moveaxis(img, 0, -1)).save(p, quality=88)
     return p
 
-def make_mesh(name, V2, T, bounds, mat):
+def asphalt_texture():
+    """procedural, tileable asphalt (periodic FFT noise) -> out/texture_<name>/asphalt.jpg"""
+    from PIL import Image
+    p = OUT / f"texture_{a.name}" / "asphalt.jpg"
+    if p.exists(): return p
+    p.parent.mkdir(exist_ok=True)
+    rng = np.random.default_rng(1630)  # Saugus founded 1629/1630
+    n = 1024; f = np.fft.fftfreq(n)[:, None] ** 2 + np.fft.fftfreq(n)[None, :] ** 2
+    img = np.zeros((n, n))
+    for sigma, w in ((0.002, 0.5), (0.02, 0.3), (0.25, 1.0)):   # patches, grain, aggregate
+        img += w * np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * np.exp(-f / sigma)))
+    img = (img - img.mean()) / img.std()
+    g = np.clip(70 + 12 * img, 0, 255)
+    speck = rng.random((n, n)) > 0.997; g[speck] = 120
+    rgb = np.stack([g, g * 0.99, g * 0.97], -1).astype(np.uint8)
+    Image.fromarray(rgb).save(p, quality=92)
+    return p
+
+ASPHALT_TILE_M = 8.0
+
+def make_mesh(name, V2, T, bounds, mat, world_uv=False):
     z = zat(V2[:, 0], V2[:, 1])
     co = np.column_stack([V2 - ORIGIN, z])
     me = bpy.data.meshes.new(name)
     me.from_pydata(co.tolist(), [], T.tolist())
     uv = me.uv_layers.new(name="UVMap")
-    u = (V2[:, 0] - bounds[0]) / (bounds[2] - bounds[0]); v = (V2[:, 1] - bounds[1]) / (bounds[3] - bounds[1])
+    if world_uv:
+        u = (V2[:, 0] - ORIGIN[0]) / ASPHALT_TILE_M; v = (V2[:, 1] - ORIGIN[1]) / ASPHALT_TILE_M
+    else:
+        u = (V2[:, 0] - bounds[0]) / (bounds[2] - bounds[0]); v = (V2[:, 1] - bounds[1]) / (bounds[3] - bounds[1])
     loop_v = np.empty(len(me.loops), dtype=int); me.loops.foreach_get("vertex_index", loop_v)
     uv.data.foreach_set("uv", np.column_stack([u[loop_v], v[loop_v]]).ravel())
     me.materials.append(mat)
@@ -148,6 +173,7 @@ def material(name, img_path=None, color=(0.3, 0.3, 0.3, 1)):
 
 # ---------- build ----------
 bpy.ops.wm.read_factory_settings(use_empty=True)
+asphalt_mat = material("asphalt", asphalt_texture())
 minx, miny, maxx, maxy = ext.bounds
 C = a.chunk
 nx, ny = math.ceil((maxx - minx) / C), math.ceil((maxy - miny) / C)
@@ -182,7 +208,7 @@ for i in range(nx):
                     parts.append((V2[used], inv_idx.reshape(-1, 3)))
             for n, (pv, pt) in enumerate(parts):
                 nm = f"{kind}_{tag}" + (f"_{n}" if len(parts) > 1 else "")
-                make_mesh(nm, pv, pt, b, mat)
+                make_mesh(nm, pv, pt, b, asphalt_mat if kind == "1ROAD" else mat, world_uv=(kind == "1ROAD"))
                 stats["road_obj" if kind == "1ROAD" else "grass_obj"] += 1
                 stats["verts"] += len(pv); stats["tris"] += len(pt); stats[kind + "_tris"] = stats.get(kind + "_tris", 0) + len(pt)
 
@@ -234,13 +260,12 @@ for _, d in decks.iterrows():
     t = np.clip(np.minimum(st, L - st) / BLEND_M, 0, 1); t = t * t * (3 - 2 * t)
     zz = zd * (1 - t) + zp * t
     b = poly.bounds; tag = d.deck_id
-    mat = material(f"ortho_{tag}", chunk_texture(f"ortho_{tag}", b))
     co = np.column_stack([V2 - ORIGIN, zz])
     me = bpy.data.meshes.new(f"1ROAD_{tag}"); me.from_pydata(co.tolist(), [], T.tolist())
     uv = me.uv_layers.new(name="UVMap")
     lv = np.empty(len(me.loops), dtype=int); me.loops.foreach_get("vertex_index", lv)
-    u = (V2[:, 0] - b[0]) / (b[2] - b[0]); v = (V2[:, 1] - b[1]) / (b[3] - b[1])
-    uv.data.foreach_set("uv", np.column_stack([u[lv], v[lv]]).ravel()); me.materials.append(mat); me.update()
+    u = (V2[:, 0] - ORIGIN[0]) / ASPHALT_TILE_M; v = (V2[:, 1] - ORIGIN[1]) / ASPHALT_TILE_M
+    uv.data.foreach_set("uv", np.column_stack([u[lv], v[lv]]).ravel()); me.materials.append(asphalt_mat); me.update()
     ob = bpy.data.objects.new(me.name, me); bpy.context.collection.objects.link(ob)
     # structure only over the true span (+1 m onto the abutments)
     # structure wherever the deck floats >0.3 m above the (bridge-removed) ground, at least the OSM span
@@ -265,6 +290,51 @@ for _, d in decks.iterrows():
         if edge.is_empty or edge.length < 2: continue
         box_along(f"1WALL_{tag}_{side}", edge, lambda x, e=edge: pz(line.project(e.interpolate(x))) , 0.4, 0.9, 0.05, concrete)
     stats["bridges"] = stats.get("bridges", 0) + 1
+
+# ---------- lane markings (from 14_markings.py), draped on the road meshes by ray casting ----------
+from mathutils.bvhtree import BVHTree
+from mathutils import Vector
+rv, rp = [], []
+for ob in bpy.data.objects:
+    if ob.type == "MESH" and ob.name.startswith("1ROAD"):
+        off = len(rv); rv.extend(v.co[:] for v in ob.data.vertices); rp.extend([off + i for i in p.vertices] for p in ob.data.polygons)
+bvh = BVHTree.FromPolygons(rv, rp) if rv else None
+mk = gpd.read_file(WORK / "markings.gpkg", layer="lines")
+mk = mk[mk.geometry.intersects(ext)]
+mats = {"white": material("line_white", color=(0.85, 0.85, 0.82, 1)), "yellow": material("line_yellow", color=(0.85, 0.65, 0.12, 1))}
+groups = {}
+for _, m in mk.iterrows():
+    line = m.geometry
+    if m.dash:
+        L = line.length; ivs = [(x, min(x + DASH_M, L)) for x in np.arange(2.0, L - 1, DASH_M + GAP_M)]
+    else:
+        ivs = [(0.0, line.length)]
+    c = line.interpolate(0.5, normalized=True)
+    i, j = int((c.x - minx) // C), int((c.y - miny) // C)
+    key = (m.color, i, j)
+    for s0, s1 in ivs:
+        st = np.append(np.arange(s0, s1, 1.5), s1)
+        if len(st) < 2: continue
+        P = np.array([line.interpolate(x).coords[0] for x in st])
+        T_ = np.gradient(P, axis=0); nn = np.linalg.norm(T_, axis=1); nn[nn == 0] = 1; T_ /= nn[:, None]
+        N = np.column_stack([-T_[:, 1], T_[:, 0]]) * m.width / 2
+        zg = zat(P[:, 0], P[:, 1])
+        start = zg + (12.0 if m.surface != "ground" else 2.0)    # decks: cast from above the deck; ground: from below any deck
+        left, right = [], []
+        for k in range(len(st)):
+            hit = bvh.ray_cast(Vector((P[k, 0] - ORIGIN[0], P[k, 1] - ORIGIN[1], start[k])), Vector((0, 0, -1)), 20.0) if bvh else (None,)
+            zz = (hit[0].z if hit[0] is not None else zg[k]) + 0.03
+            for arr, sg in ((left, 1), (right, -1)):
+                q = P[k] + sg * N[k]; arr.append((q[0] - ORIGIN[0], q[1] - ORIGIN[1], zz))
+        groups.setdefault(key, []).append((left, right))
+for (color, i, j), strips in groups.items():
+    verts, faces = [], []
+    for left, right in strips:
+        n = len(left); o = len(verts); verts += left + right
+        faces += [(o + k, o + n + k, o + n + k + 1, o + k + 1) for k in range(n - 1)]
+    me = bpy.data.meshes.new(f"LINES_{color}_c{i:02d}_{j:02d}"); me.from_pydata(verts, [], faces); me.materials.append(mats[color]); me.update()
+    ob = bpy.data.objects.new(me.name, me); bpy.context.collection.objects.link(ob)
+stats["marking_objs"] = len(groups)
 
 # ---------- jersey barriers ----------
 # one row of 3 m precast sections along each barrier line (work/barriers.gpkg:lines, from 11_barrier_lines.py)

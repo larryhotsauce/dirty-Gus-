@@ -151,6 +151,7 @@ for ci, r in cl.iterrows():
         deck_on_span = np.interp(np.arange(0, span.length + 0.1, 2.0) + (s0 - e0), st, prof)
         names = sorted({str(br.at[i, "name"]) for i in bis})
         decks.append(dict(deck_id=f"BR{len(decks)+1:03d}", street=r.STREETNAME, osm_name="; ".join(names), route=r.RT_NUMBER,
+                          RDTYPE=r.RDTYPE, OPERATION=r.get("OPERATION"), NUM_LANES=r.NUM_LANES, OPP_LANES=r.OPP_LANES, ROUTE_DIRE=r.ROUTE_DIRE,
                           width_m=r.width_m, span_start=round(s0 - e0, 2), span_end=round(s1 - e0, 2), length_m=round(L, 1),
                           span_m=round(s1 - s0, 1), z_start=round(z0, 2), z_end=round(z1, 2), max_drop_fixed=round(float(np.nanmax(deck_on_span - under)), 1),
                           profile=json.dumps(np.round(prof, 3).tolist()), geometry=line))
