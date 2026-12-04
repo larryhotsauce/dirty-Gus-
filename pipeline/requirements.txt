@@ -8,5 +8,6 @@ pyarrow
 scipy
 triangle
 pillow
+laspy[lazrs]      # EPT point cloud tiles (trees)
 matplotlib
 bpy==5.3.0        # Blender as a Python module (headless); or run blender/*.py inside Blender 5.x

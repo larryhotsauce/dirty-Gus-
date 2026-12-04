@@ -31,13 +31,29 @@ origin near the town centre (see `out/saugus_origin.txt`).
 - `AC_START_0`, `AC_PIT_0`, `AC_HOTLAP_START_0`, `AC_TIME_0_L/R` placed on Route 1 northbound
 - Every mesh is under 60k vertices (KN5 limit)
 
+## Phase 2 additions (v0.2)
+- `12_bridges.py`: 16 road bridges rebuilt (the lidar is bridge-removed). OSM bridge flags are matched to MassDOT centerlines, and each deck is a cubic profile between the approach grades. Every overpass gets about 6 m of clearance (report: `out/bridges.csv`). Decks get parapets (`1WALL_BRnnn_L/R`), slabs and abutments.
+- Graded terrain: dense within 15 m of roads, coarse beyond. 6.4M -> 2.3M triangles (`--terrain-area`, `--far-area`, `--near-m`, `--edge-m`).
+- `14_markings.py`: 162 km of lane markings from MassDOT lane counts, and a procedural asphalt texture on all roads.
+- 12 spawn and pit slots on Route 1 NB, plus two timing lines.
+- `20_ac_track_folder.py`: AC track folder (ui, map.png + map.ini) and a KsEditor input folder. See `KSEDITOR_GUIDE.md`.
+
+## v0.3 additions
+- `15_surfaces.py`: road material per segment from the MassDOT surface type and road class, corrected by OSM `surface` tags where MassDOT is stale (6 classes: new, arterial and worn asphalt, chip-seal, gravel, dirt). Curbs and sidewalks come from MassDOT CURB and sidewalk widths: 178 km of 15 cm granite curb and 0.21 km² of concrete sidewalk.
+- `textures.py`: procedural tileable textures (asphalt grades with sealed cracks and patches, chip-seal, gravel, dirt, jointed concrete, granite).
+- Physics: `1WORN`, `1CHIPSEAL`, `1GRAVEL`, `1DIRT`, `1CURB`, `1SIDEWALK` with a matching `data/surfaces.ini`.
+- Terrain meshing switched to a graded hex grid with constrained Delaunay, which is faster and can't hang. The full town is 2.1M triangles.
+
+## v0.4 additions
+- `16_trees.py` + `ept.py`: 100,258 trees from the USGS 3DEP 2021 point cloud (EPT on AWS, vegetation classes 3/4/5). A canopy height model gives tree tops and crown radii, and the leaf-off 2025 orthophoto separates evergreen from deciduous. Each tree is 3 crossed alpha cards (`TREES_*`, no collision).
+- `17_signs.py`: green street-name signs at 491 junctions, using a texture atlas with 490 names.
+- The start grid is in Saugus Center (Central St north of the Central/Main/Hamilton junction, facing south). Use `--start-street` and `--start-xy` to move it.
+- `map.png` names the main roads and marks the start. `saugus_street_map.png` names every street.
+
 ## Known gaps (next phase)
-- Bridges and overpasses: lidar bare earth removes bridge decks, so Route 1 over Essex St / Main St and the
-  Route 107 river bridges currently follow the ground. Needs bridge decks from OSM `is_bridge` + MassDOT structures.
 - Route 1 NB and SB carriageways merge into one surface where the median is narrow.
-- Roads are textured with the aerial photo; asphalt shader, lane markings, kerbs still to do.
-- No 3D buildings or trees yet (Overture footprints with heights are already downloaded: 15.5k buildings).
-- Terrain is ~6.4M triangles total; will need LODs or coarser terrain away from roads for good FPS.
+- Crosswalks, stop bars and driveway curb cuts are still to do.
+- No 3D buildings yet (Overture footprints with heights are already downloaded: 15.5k buildings).
 
 ## Needs a Windows PC with Assetto Corsa
 - KsEditor: import `saugus.fbx`, set shaders (ksPerPixel for terrain/road), hide `1WALL_TOWNLINE_*`, export KN5

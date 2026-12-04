@@ -32,7 +32,7 @@ if rel is None:
     rel = sorted(re.findall(r"<Prefix>release/([^<]+)/</Prefix>", x))[-1]
 print("Overture release", rel)
 w, s, e, n = aoi.to_crs(4326).total_bounds
-import json, pyarrow.dataset as ds, pyarrow.fs as pafs
+import json, re, pyarrow.dataset as ds, pyarrow.fs as pafs
 s3 = pafs.S3FileSystem(anonymous=True, region="us-west-2")
 flt = ((ds.field("bbox", "xmin") < e) & (ds.field("bbox", "xmax") > w) &
        (ds.field("bbox", "ymin") < n) & (ds.field("bbox", "ymax") > s))
@@ -50,6 +50,25 @@ def flat(v):
     if isinstance(v, (list, dict)): return json.dumps(v, default=str)
     if hasattr(v, "tolist"): return json.dumps(v.tolist(), default=str)
     return v
+
+def bridge_parts(seg):
+    """road_flags is_bridge / is_tunnel (+ level_rules) -> one row per flagged sub-line"""
+    from shapely.ops import substring
+    rows = []
+    for _, r in seg.iterrows():
+        if not isinstance(r.road_flags, str) or ("is_bridge" not in r.road_flags and "is_tunnel" not in r.road_flags): continue
+        lev = json.loads(r.level_rules) if isinstance(r.level_rules, str) else []
+        for f in json.loads(r.road_flags):
+            vals = str(f.get("values"))
+            kind = "bridge" if "is_bridge" in vals else "tunnel" if "is_tunnel" in vals else None
+            if not kind: continue
+            bt = f.get("between")
+            a0, a1 = (0.0, 1.0) if bt is None else [float(x) for x in re.findall(r"[-\d.e]+", str(bt))[:2]]
+            g = r.geometry; L = g.length
+            part = substring(g, a0 * L, a1 * L)
+            level = next((int(l["value"]) for l in lev if l.get("between") is None or str(l.get("between")) == str(bt)), 1 if kind == "bridge" else -1)
+            rows.append(dict(id=r.id, kind=kind, name=r["name"], road_class=r["class"], level=level, length_m=round(part.length, 1), geometry=part))
+    return gpd.GeoDataFrame(rows, geometry="geometry", crs=seg.crs)
 gpkg = WORK / "overture.gpkg"
 for name, (theme, typ, cols) in layers.items():
     d = ds.dataset(f"overturemaps-us-west-2/release/{rel}/theme={theme}/type={typ}/", filesystem=s3, format="parquet")
@@ -60,6 +79,8 @@ for name, (theme, typ, cols) in layers.items():
     for c in df.columns:
         if c != "geometry" and df[c].dtype == object: df[c] = df[c].map(flat)
     g = gpd.GeoDataFrame(df.drop(columns="geometry"), geometry=shapely.from_wkb(df.geometry), crs=4326).to_crs(CRS)
+    if name == "segments":   # 'between' ranges refer to the unclipped line, so cut bridges/tunnels out first
+        bridge_parts(g).to_file(gpkg, layer="bridges_tunnels")
     g = gpd.clip(g, aoi)
     g.to_file(gpkg, layer=name)
     print(name, len(g), flush=True)
