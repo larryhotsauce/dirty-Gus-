@@ -1,4 +1,6 @@
-"""Render an oblique preview of a built .blend (Cycles CPU, low samples). Usage: python3 blender/render_preview.py out/x.blend out/x.png"""
+"""Render an oblique preview of a built .blend (Cycles CPU, low samples).
+Usage: python3 blender/render_preview.py out/x.blend out/x.png [roads|-] [cx cy dist heading_deg]
+(cx, cy in EPSG:6348; read out/<name>_origin.txt for the local origin)"""
 import sys, math, bpy, mathutils
 blend, png = sys.argv[1], sys.argv[2]
 bpy.ops.wm.open_mainfile(filepath=blend)
@@ -14,6 +16,15 @@ lo = mathutils.Vector([min(p[i] for p in pts) for i in range(3)]); hi = mathutil
 ctr = (lo + hi) / 2; size = max(hi.x - lo.x, hi.y - lo.y)
 cam = bpy.data.objects.new("cam", bpy.data.cameras.new("cam")); sc.collection.objects.link(cam)
 cam.location = ctr + mathutils.Vector((0, -size * 0.75, size * 0.55))
+if len(sys.argv) > 7:
+    import re, os
+    ox, oy = map(float, re.findall(r"[\d.]+", open(blend.replace(".blend", "_origin.txt")).read())[-2:])
+    cx, cy, dist, hd = map(float, sys.argv[4:8])
+    hit = sc.ray_cast(bpy.context.evaluated_depsgraph_get(), mathutils.Vector((cx - ox, cy - oy, 500)), mathutils.Vector((0, 0, -1)))
+    ctr = mathutils.Vector((cx - ox, cy - oy, hit[1].z if hit[0] else 10))
+    h = math.radians(hd)
+    cam.location = ctr + mathutils.Vector((-math.sin(h) * dist, -math.cos(h) * dist, dist * 0.45))
+    size = dist
 cam.rotation_euler = (ctr - cam.location).to_track_quat("-Z", "Y").to_euler()
 cam.data.clip_end = size * 10; sc.camera = cam
 sun = bpy.data.objects.new("sun", bpy.data.lights.new("sun", "SUN")); sun.data.energy = 4

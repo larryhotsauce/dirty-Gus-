@@ -8,7 +8,7 @@ from shapely.ops import substring
 from config import WORK, OUT
 
 pts = gpd.read_file(WORK / "barriers.gpkg", layer="barriers")
-road = gpd.read_file(WORK / "roads.gpkg", layer="road_area").geometry.iloc[0]
+road = gpd.read_file(WORK / "roads.gpkg", layer="road_area_all").geometry.iloc[0]
 rows = []
 for _, r in pts.iterrows():
     p = r.geometry; h = math.radians(r.heading_deg)

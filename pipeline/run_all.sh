@@ -8,6 +8,7 @@ python3 03_ortho.py           # MassGIS 2025 orthophotos -> ortho_0.3m.tif  (ORT
 python3 04_vectors.py         # MassDOT roads + Overture (OSM-derived) roads/buildings/landuse/water
 python3 05_barriers.py        # town-line crossings + Route 1 ramp points
 python3 10_road_network.py    # road centerlines w/ widths, dissolved road surface, smoothed DEM
-python3 11_barrier_lines.py   # barrier points -> full-width barrier lines
+python3 12_bridges.py         # bridge decks rebuilt from approach grades (lidar is bridge-removed)
+python3 13_barrier_lines.py   # barrier points -> full-width barrier lines
 python3 blender/build_track.py --name saugus "$@"   # -> out/saugus.fbx + out/texture_saugus/
 python3 blender/render_preview.py ../out/saugus.blend ../out/saugus_preview.png

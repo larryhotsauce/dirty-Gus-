@@ -7,12 +7,13 @@ Run with the bpy module (pip install bpy==5.3.0, Python 3.13) or inside Blender:
 Produces out/saugus.blend, out/saugus.fbx and out/texture_<name>/*.jpg.
 AC conventions used:
   1ROAD_cX_Y   drivable asphalt (physics: ROAD)        1GRASS_cX_Y  terrain (physics: GRASS)
+  1ROAD_BRnnn  bridge decks, 1WALL_BRnnn_L/R parapets, BRIDGE_BRnnn_slab (visual only)
   1WALL_Bnnn   jersey barriers (physics: WALL)      1WALL_TOWNLINE_nn  invisible wall on the town line         AC_START_0 / AC_PIT_0 / AC_HOTLAP_START_0 / AC_TIME_0_L/R
 Every mesh is kept under 65k vertices (KN5 uses 16-bit indices)."""
-import sys, os, math, argparse
+import sys, os, math, argparse, json
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-import numpy as np, geopandas as gpd, rasterio, triangle, shapely
+import numpy as np, geopandas as gpd, rasterio, triangle, shapely, shapely.affinity, shapely.ops
 from shapely.geometry import box, Polygon, MultiPolygon
 from rasterio.windows import from_bounds
 from rasterio.enums import Resampling
@@ -147,6 +148,86 @@ for i in range(nx):
                 make_mesh(nm, pv, pt, b, mat)
                 stats["road_obj" if kind == "1ROAD" else "grass_obj"] += 1
                 stats["verts"] += len(pv); stats["tris"] += len(pt)
+
+# ---------- bridge decks (from 12_bridges.py) ----------
+# The lidar is bridge-removed, so decks follow a profile built from the approach grades instead of the DEM.
+from shapely.geometry import Point as _P
+from shapely.ops import substring as _sub
+decks = gpd.read_file(WORK / "bridges.gpkg", layer="decks")
+decks = decks[decks.geometry.intersects(ext)]
+concrete = material("bridge_concrete", color=(0.55, 0.54, 0.52, 1))
+BLEND_M = 4.0   # crossfall blends from DEM to the profile over the first/last 4 m
+
+def strip_mesh(name, left, right, mat, ob_hide=False):
+    me = bpy.data.meshes.new(name)
+    n = len(left); verts = list(left) + list(right)
+    faces = [(i, i + 1, n + i + 1, n + i) for i in range(n - 1)]
+    me.from_pydata(verts, [], faces); me.materials.append(mat); me.update()
+    ob = bpy.data.objects.new(name, me); bpy.context.collection.objects.link(ob); return ob
+
+def box_along(name, line, zf, w, h, below, mat):
+    """closed box swept along a 2D line; zf(station)->base z; top at base+h, bottom at base-below"""
+    st = np.arange(0, line.length + 0.01, 1.0)
+    if st[-1] < line.length: st = np.append(st, line.length)
+    P = np.array([line.interpolate(x).coords[0] for x in st])
+    T = np.gradient(P, axis=0); T /= np.linalg.norm(T, axis=1)[:, None]; N = np.column_stack([-T[:, 1], T[:, 0]])
+    zb = np.array([zf(x) for x in st])
+    ring = [(-w / 2, -below), (w / 2, -below), (w / 2, h), (-w / 2, h)]
+    verts, faces = [], []
+    for i in range(len(st)):
+        for (o, dz) in ring:
+            q = P[i] + N[i] * o; verts.append((q[0] - ORIGIN[0], q[1] - ORIGIN[1], zb[i] + dz))
+    for i in range(len(st) - 1):
+        for k in range(4):
+            a0, a1 = i * 4 + k, i * 4 + (k + 1) % 4
+            faces.append((a0, a1, a1 + 4, a0 + 4))
+    faces.append((0, 1, 2, 3)[::-1]); m = (len(st) - 1) * 4; faces.append((m, m + 1, m + 2, m + 3))
+    me = bpy.data.meshes.new(name); me.from_pydata(verts, [], faces); me.materials.append(mat); me.update()
+    ob = bpy.data.objects.new(name, me); bpy.context.collection.objects.link(ob); return ob
+
+for _, d in decks.iterrows():
+    line = d.geometry; prof = np.array(json.loads(d.profile)); L = line.length
+    pz = lambda st: float(np.interp(st, np.arange(len(prof)), prof))
+    poly = line.buffer(d.width_m / 2, cap_style="flat", join_style="round", quad_segs=4)
+    V2, T = tri(poly, a.road_area, 1.5)
+    if V2 is None: continue
+    st = np.array([line.project(_P(x, y)) for x, y in V2])
+    zp = np.interp(st, np.arange(len(prof)), prof)
+    zd = zat(V2[:, 0], V2[:, 1])
+    t = np.clip(np.minimum(st, L - st) / BLEND_M, 0, 1); t = t * t * (3 - 2 * t)
+    zz = zd * (1 - t) + zp * t
+    b = poly.bounds; tag = d.deck_id
+    mat = material(f"ortho_{tag}", chunk_texture(f"ortho_{tag}", b))
+    co = np.column_stack([V2 - ORIGIN, zz])
+    me = bpy.data.meshes.new(f"1ROAD_{tag}"); me.from_pydata(co.tolist(), [], T.tolist())
+    uv = me.uv_layers.new(name="UVMap")
+    lv = np.empty(len(me.loops), dtype=int); me.loops.foreach_get("vertex_index", lv)
+    u = (V2[:, 0] - b[0]) / (b[2] - b[0]); v = (V2[:, 1] - b[1]) / (b[3] - b[1])
+    uv.data.foreach_set("uv", np.column_stack([u[lv], v[lv]]).ravel()); me.materials.append(mat); me.update()
+    ob = bpy.data.objects.new(me.name, me); bpy.context.collection.objects.link(ob)
+    # structure only over the true span (+1 m onto the abutments)
+    # structure wherever the deck floats >0.3 m above the (bridge-removed) ground, at least the OSM span
+    sts = np.arange(0, L + 0.01, 0.5)
+    gap = np.array([pz(x) for x in sts]) - zat(*np.array([line.interpolate(x).coords[0] for x in sts]).T)
+    up = sts[gap > 0.3]
+    s0 = max(min(d.span_start, up.min() if len(up) else d.span_start) - 1, 0)
+    s1 = min(max(d.span_end, up.max() if len(up) else d.span_end) + 1, L)
+    span = _sub(line, s0, s1)
+    for at in (s0, s1):   # abutment walls closing the ends of the gap
+        tip = _sub(line, max(at - 0.4, 0), min(at + 0.4, L))
+        if tip.length < 0.2: continue
+        nrm_line = shapely.affinity.rotate(tip, 90, origin=line.interpolate(at))
+        nrm_line = shapely.affinity.scale(nrm_line, (d.width_m + 0.8) / max(nrm_line.length, 0.01), (d.width_m + 0.8) / max(nrm_line.length, 0.01), origin=line.interpolate(at))
+        depth = pz(at) - float(np.min(zat(*np.array([line.interpolate(min(max(at + k, 0), L)).coords[0] for k in (-6, -3, 0, 3, 6)]).T))) + 1.5
+        box_along(f"BRIDGE_{tag}_abut{int(at)}", nrm_line, lambda x, at=at: pz(at) - 1.2, 0.8, 0.0, max(depth, 0.5), concrete)
+    box_along(f"BRIDGE_{tag}_slab", span, lambda x: pz(x + s0) - 0.05, d.width_m + 0.8, 0.0, 1.2, concrete)
+    for side, sgn in (("L", 1), ("R", -1)):
+        edge = span.simplify(0.3).offset_curve(sgn * (d.width_m / 2 + 0.2), join_style="mitre")
+        if edge.geom_type == "MultiLineString": edge = shapely.ops.linemerge(edge)
+        if edge.geom_type == "MultiLineString": edge = max(edge.geoms, key=lambda g: g.length)
+        if edge.is_empty or edge.length < 2: continue
+        box_along(f"1WALL_{tag}_{side}", edge, lambda x, e=edge: pz(line.project(e.interpolate(x))) , 0.4, 0.9, 0.05, concrete)
+    stats["bridges"] = stats.get("bridges", 0) + 1
 
 # ---------- jersey barriers ----------
 # one row of 3 m precast sections along each barrier line (work/barriers.gpkg:lines, from 11_barrier_lines.py)
