@@ -24,8 +24,12 @@ argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:]
 ap = argparse.ArgumentParser()
 ap.add_argument("--window", help="minx,miny,maxx,maxy in EPSG:6348 metres (test builds)")
 ap.add_argument("--chunk", type=float, default=500)
-ap.add_argument("--terrain-area", type=float, default=12.0, help="max triangle area m2 for terrain")
-ap.add_argument("--road-area", type=float, default=3.0, help="max triangle area m2 for road surface")
+ap.add_argument("--terrain-area", type=float, default=25.0, help="max triangle area m2 for terrain")
+ap.add_argument("--far-area", type=float, default=150.0, help="max triangle area m2 for terrain > --near-m from roads")
+ap.add_argument("--near-m", type=float, default=15.0, help="terrain within this distance of a road keeps --terrain-area")
+ap.add_argument("--edge-m", type=float, default=3.0, help="vertex spacing along road edges / chunk borders")
+ap.add_argument("--min-angle", type=float, default=20, help="triangle quality (min angle, deg); lower = faster size grading")
+ap.add_argument("--road-area", type=float, default=5.0, help="max triangle area m2 for road surface")
 ap.add_argument("--tex-res", type=float, default=0.5, help="orthophoto texture metres/pixel")
 ap.add_argument("--ramps", action="store_true", help="also place barriers on Route 1 ramps")
 ap.add_argument("--name", default="saugus")
@@ -40,6 +44,7 @@ dem = rasterio.open(WORK / "dem_smooth_1m.tif")
 Z = dem.read(1); inv = ~dem.transform
 ortho_path = sorted(WORK.glob("ortho_*m.tif"))[0]
 ortho = rasterio.open(ortho_path)
+road_near = roads.buffer(a.near_m, quad_segs=2).simplify(2.0)
 ext = aoi if not a.window else aoi.intersection(box(*map(float, a.window.split(","))))
 ORIGIN = np.round(np.array(town.centroid.coords[0]) / 100) * 100   # local origin (AC wants coords near 0)
 
@@ -72,7 +77,35 @@ def pslg(geom, seg_len):
 def tri(geom, max_area, seg_len):
     d = pslg(geom, seg_len)
     if d is None: return None, None
-    t = triangle.triangulate(d, f"pq28a{max_area}")
+    t = triangle.triangulate(d, f"pq{a.min_angle:g}a{max_area}")
+    return t["vertices"], t["triangles"]
+
+def tri_zoned(geom, zones, seg_len):
+    """triangulate geom with a max triangle area per zone: zones = [(polygon, max_area), ...] covering geom.
+    One PSLG (shared zone edges, no cracks); triangle's regional area constraints do the grading."""
+    base = pslg(geom, seg_len)
+    if base is None: return None, None
+    V = [tuple(np.round(v, 3)) for v in base["vertices"]]; S = [tuple(x) for x in base["segments"]]
+    idx = {v: i for i, v in enumerate(V)}
+    def vid(v):
+        v = tuple(np.round(v, 3))
+        if v not in idx: idx[v] = len(V); V.append(v)
+        return idx[v]
+    regions = []
+    for zpoly, area in zones:
+        polys = [zpoly] if isinstance(zpoly, Polygon) else [g for g in getattr(zpoly, "geoms", []) if isinstance(g, Polygon)]
+        for p in polys:
+            if p.area < 1: continue
+            regions.append([*p.representative_point().coords[0], 0, area])
+            p = shapely.segmentize(p, seg_len)
+            for ring in [p.exterior, *p.interiors]:
+                pts = np.asarray(ring.coords)[:-1]
+                ids = [vid(q) for q in pts]
+                S.extend((ids[i], ids[(i + 1) % len(ids)]) for i in range(len(ids)) if ids[i] != ids[(i + 1) % len(ids)])
+    d = {"vertices": np.array(V), "segments": np.array(sorted({tuple(sorted(x)) for x in S}))}
+    if "holes" in base: d["holes"] = base["holes"]
+    if regions: d["regions"] = np.array(regions)
+    t = triangle.triangulate(d, f"pq{a.min_angle:g}Aa")
     return t["vertices"], t["triangles"]
 
 def chunk_texture(name, bounds):
@@ -129,9 +162,13 @@ for i in range(nx):
         mat = material(f"ortho_{tag}", tex)
         rd = cell.intersection(roads)
         gr = cell.difference(roads)
-        for kind, geom, area, seg in (("1ROAD", rd, a.road_area, 2.0), ("1GRASS", gr, a.terrain_area, 2.0)):
+        for kind, geom, area, seg in (("1ROAD", rd, a.road_area, a.edge_m), ("1GRASS", gr, a.terrain_area, a.edge_m)):
             if geom.is_empty: continue
-            V2, T = tri(geom, area, seg)
+            if kind == "1GRASS":   # dense next to roads (kerbs, embankments), coarse scenery further away
+                near = geom.intersection(road_near)
+                V2, T = tri_zoned(geom, [(near, a.terrain_area), (geom.difference(road_near), a.far_area)], seg)
+            else:
+                V2, T = tri(geom, area, seg)
             if V2 is None or len(T) == 0: continue
             # split if over the KN5 vertex limit
             parts = [(V2, T)]
@@ -147,7 +184,7 @@ for i in range(nx):
                 nm = f"{kind}_{tag}" + (f"_{n}" if len(parts) > 1 else "")
                 make_mesh(nm, pv, pt, b, mat)
                 stats["road_obj" if kind == "1ROAD" else "grass_obj"] += 1
-                stats["verts"] += len(pv); stats["tris"] += len(pt)
+                stats["verts"] += len(pv); stats["tris"] += len(pt); stats[kind + "_tris"] = stats.get(kind + "_tris", 0) + len(pt)
 
 # ---------- bridge decks (from 12_bridges.py) ----------
 # The lidar is bridge-removed, so decks follow a profile built from the approach grades instead of the DEM.
