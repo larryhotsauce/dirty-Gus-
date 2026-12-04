@@ -38,9 +38,15 @@ origin near the town centre (see `out/saugus_origin.txt`).
 - 12 spawn and pit slots on Route 1 NB, plus two timing lines.
 - `20_ac_track_folder.py`: AC track folder (ui, map.png + map.ini) and a KsEditor input folder. See `KSEDITOR_GUIDE.md`.
 
+## v0.3 additions
+- `15_surfaces.py`: road material per segment from the MassDOT surface type and road class, corrected by OSM `surface` tags where MassDOT is stale (6 classes: new, arterial and worn asphalt, chip-seal, gravel, dirt). Curbs and sidewalks come from MassDOT CURB and sidewalk widths: 178 km of 15 cm granite curb and 0.21 km² of concrete sidewalk.
+- `textures.py`: procedural tileable textures (asphalt grades with sealed cracks and patches, chip-seal, gravel, dirt, jointed concrete, granite).
+- Physics: `1WORN`, `1CHIPSEAL`, `1GRAVEL`, `1DIRT`, `1CURB`, `1SIDEWALK` with a matching `data/surfaces.ini`.
+- Terrain meshing switched to a graded hex grid with constrained Delaunay, which is faster and can't hang. The full town is 2.1M triangles.
+
 ## Known gaps (next phase)
 - Route 1 NB and SB carriageways merge into one surface where the median is narrow.
-- Kerbs, crosswalks and stop bars are still to do.
+- Crosswalks, stop bars and driveway curb cuts are still to do.
 - No 3D buildings or trees yet (Overture footprints with heights are already downloaded: 15.5k buildings).
 
 ## Needs a Windows PC with Assetto Corsa

@@ -6,6 +6,7 @@ Run with the bpy module (pip install bpy==5.3.0, Python 3.13) or inside Blender:
 
 Produces out/saugus.blend, out/saugus.fbx and out/texture_<name>/*.jpg.
 AC conventions used:
+  1ROAD_cX_Y_<mat> / 1WORN_ / 1CHIPSEAL_ / 1GRAVEL_ / 1DIRT_  road surface by material   1CURB_ curb faces   1SIDEWALK_ sidewalks
   1ROAD_cX_Y   drivable asphalt (physics: ROAD)        1GRASS_cX_Y  terrain (physics: GRASS)
   LINES_<color>_cX_Y  lane markings (visual only, 3 cm above the road)
   1ROAD_BRnnn  bridge decks, 1WALL_BRnnn_L/R parapets, BRIDGE_BRnnn_slab (visual only)
@@ -13,7 +14,7 @@ AC conventions used:
 Every mesh is kept under 65k vertices (KN5 uses 16-bit indices)."""
 import sys, os, math, argparse, json
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # pipeline/ (config, textures)
 import numpy as np, geopandas as gpd, rasterio, triangle, shapely, shapely.affinity, shapely.ops
 from shapely.geometry import box, Polygon, MultiPolygon
 from rasterio.windows import from_bounds
@@ -78,17 +79,19 @@ def pslg(geom, seg_len):
     if H: d["holes"] = np.array(H)
     return d
 
-def tri(geom, max_area, seg_len):
+def tri(geom, max_area, seg_len, keep_boundary=False, quality=True):
+    """keep_boundary: no Steiner points on edges, so neighbouring pieces cut from one overlay stay watertight"""
     d = pslg(geom, seg_len)
     if d is None: return None, None
-    t = triangle.triangulate(d, f"pq{a.min_angle:g}a{max_area}")
+    flags = (f"pq{a.min_angle:g}a{max_area}" if quality else "p") + ("Y" if keep_boundary else "")
+    t = triangle.triangulate(d, flags)
     return t["vertices"], t["triangles"]
 
-def tri_zoned(geom, zones, seg_len):
+def tri_zoned(geom, zones, seg_len, want_attr=False):
     """triangulate geom with a max triangle area per zone: zones = [(polygon, max_area), ...] covering geom.
     One PSLG (shared zone edges, no cracks); triangle's regional area constraints do the grading."""
     base = pslg(geom, seg_len)
-    if base is None: return None, None
+    if base is None: return (None, None, None) if want_attr else (None, None)
     V = [tuple(np.round(v, 3)) for v in base["vertices"]]; S = [tuple(x) for x in base["segments"]]
     idx = {v: i for i, v in enumerate(V)}
     def vid(v):
@@ -96,11 +99,12 @@ def tri_zoned(geom, zones, seg_len):
         if v not in idx: idx[v] = len(V); V.append(v)
         return idx[v]
     regions = []
-    for zpoly, area in zones:
+    for z in zones:
+        zpoly, area = z[0], z[1]; attr = z[2] if len(z) > 2 else 0
         polys = [zpoly] if isinstance(zpoly, Polygon) else [g for g in getattr(zpoly, "geoms", []) if isinstance(g, Polygon)]
         for p in polys:
             if p.area < 1: continue
-            regions.append([*p.representative_point().coords[0], 0, area])
+            regions.append([*p.representative_point().coords[0], attr, area])
             p = shapely.segmentize(p, seg_len)
             for ring in [p.exterior, *p.interiors]:
                 pts = np.asarray(ring.coords)[:-1]
@@ -110,6 +114,37 @@ def tri_zoned(geom, zones, seg_len):
     if "holes" in base: d["holes"] = base["holes"]
     if regions: d["regions"] = np.array(regions)
     t = triangle.triangulate(d, f"pq{a.min_angle:g}Aa")
+    if want_attr:
+        return t["vertices"], t["triangles"], t.get("triangle_attributes", np.zeros((len(t["triangles"]), 1)))[:, 0].round().astype(int)
+    return t["vertices"], t["triangles"]
+
+def hexgrid(bounds, step):
+    x0, y0, x1, y1 = bounds; dy = step * 0.866
+    ys = np.arange(y0 + dy / 2, y1, dy)
+    pts = [np.column_stack([np.arange(x0 + (step / 2 if k % 2 else 0), x1, step), np.full(int(np.ceil((x1 - x0 - (step / 2 if k % 2 else 0)) / step)), y)]) for k, y in enumerate(ys)]
+    pts = [p for p in pts if len(p)]
+    return np.vstack(pts) if pts else np.zeros((0, 2))
+
+def tri_graded(geom, near_poly, s_near, s_far, seg_len):
+    """Constrained Delaunay of the boundary + a hex grid of interior points (fine near roads, coarse elsewhere).
+    No refinement step, so it can't hang or blow up on awkward geometry the way quality meshing can."""
+    d = pslg(geom, seg_len)
+    if d is None: return None, None
+    inner = []
+    for poly, st in ((geom.intersection(near_poly), s_near), (geom.difference(near_poly), s_far)):
+        if poly.is_empty: continue
+        g = hexgrid(poly.bounds, st)
+        if not len(g): continue
+        pts = shapely.points(g)
+        ok = shapely.contains_xy(poly, g[:, 0], g[:, 1])
+        g, pts = g[ok], pts[ok]
+        if len(g):
+            ok = shapely.distance(pts, geom.boundary) > 0.45 * st
+            g = g[ok]
+        inner.append(g)
+    if inner:
+        d["vertices"] = np.vstack([d["vertices"], *inner])
+    t = triangle.triangulate(d, "p")
     return t["vertices"], t["triangles"]
 
 def chunk_texture(name, bounds):
@@ -124,34 +159,21 @@ def chunk_texture(name, bounds):
     Image.fromarray(np.moveaxis(img, 0, -1)).save(p, quality=88)
     return p
 
-def asphalt_texture():
-    """procedural, tileable asphalt (periodic FFT noise) -> out/texture_<name>/asphalt.jpg"""
-    from PIL import Image
-    p = OUT / f"texture_{a.name}" / "asphalt.jpg"
-    if p.exists(): return p
-    p.parent.mkdir(exist_ok=True)
-    rng = np.random.default_rng(1630)  # Saugus founded 1629/1630
-    n = 1024; f = np.fft.fftfreq(n)[:, None] ** 2 + np.fft.fftfreq(n)[None, :] ** 2
-    img = np.zeros((n, n))
-    for sigma, w in ((0.002, 0.5), (0.02, 0.3), (0.25, 1.0)):   # patches, grain, aggregate
-        img += w * np.real(np.fft.ifft2(np.fft.fft2(rng.standard_normal((n, n))) * np.exp(-f / sigma)))
-    img = (img - img.mean()) / img.std()
-    g = np.clip(70 + 12 * img, 0, 255)
-    speck = rng.random((n, n)) > 0.997; g[speck] = 120
-    rgb = np.stack([g, g * 0.99, g * 0.97], -1).astype(np.uint8)
-    Image.fromarray(rgb).save(p, quality=92)
-    return p
+import textures as TX   # procedural road / sidewalk / curb textures (pipeline/textures.py)
+CURB_H = 0.15           # 6-inch granite curb reveal
+# physics keys: ROAD is built in; WORN, CHIPSEAL, GRAVEL, DIRT, CURB, SIDEWALK are defined in data/surfaces.ini
+PHYS = {"asphalt_new": "1ROAD", "asphalt_arterial": "1ROAD", "asphalt_worn": "1WORN", "chipseal": "1CHIPSEAL",
+        "gravel": "1GRAVEL", "dirt": "1DIRT"}
+ASPHALT_TILE_M = TX.TILE_M["asphalt_new"]
 
-ASPHALT_TILE_M = 8.0
-
-def make_mesh(name, V2, T, bounds, mat, world_uv=False):
-    z = zat(V2[:, 0], V2[:, 1])
+def make_mesh(name, V2, T, bounds, mat, world_uv=False, z=None, tile_m=ASPHALT_TILE_M):
+    if z is None: z = zat(V2[:, 0], V2[:, 1])
     co = np.column_stack([V2 - ORIGIN, z])
     me = bpy.data.meshes.new(name)
     me.from_pydata(co.tolist(), [], T.tolist())
     uv = me.uv_layers.new(name="UVMap")
     if world_uv:
-        u = (V2[:, 0] - ORIGIN[0]) / ASPHALT_TILE_M; v = (V2[:, 1] - ORIGIN[1]) / ASPHALT_TILE_M
+        u = (V2[:, 0] - ORIGIN[0]) / tile_m; v = (V2[:, 1] - ORIGIN[1]) / tile_m
     else:
         u = (V2[:, 0] - bounds[0]) / (bounds[2] - bounds[0]); v = (V2[:, 1] - bounds[1]) / (bounds[3] - bounds[1])
     loop_v = np.empty(len(me.loops), dtype=int); me.loops.foreach_get("vertex_index", loop_v)
@@ -176,8 +198,49 @@ def material(name, img_path=None, color=(0.3, 0.3, 0.3, 1)):
 # ---------- build ----------
 bpy.ops.wm.read_factory_settings(use_empty=True)
 for old in (OUT / f"texture_{a.name}").glob("ortho_*.jpg"): old.unlink()   # stale textures from earlier builds of this name
-asphalt_mat = material("asphalt", asphalt_texture())
+TEX = TX.make_all(OUT / f"texture_{a.name}")
+mats = {k: material(k, TEX[k]) for k in TX.TILE_M}
+asphalt_mat = mats["asphalt_new"]          # bridge decks
 tex_mats = {}
+RM = gpd.read_file(WORK / "surfaces.gpkg", layer="road_mat")
+RM = RM[RM.material.isin(PHYS)].reset_index(drop=True)
+side = gpd.read_file(WORK / "surfaces.gpkg", layer="sidewalk").geometry.iloc[0]
+curbs = gpd.read_file(WORK / "surfaces.gpkg", layer="curb")
+side_ix = shapely.STRtree(list(side.geoms)) if hasattr(side, "geoms") else None
+
+def split_parts(V2, T, b):
+    """split a mesh under the KN5 vertex limit -> [(verts, tris, original vertex indices)]"""
+    if len(V2) <= MAXV: return [(V2, T, np.arange(len(V2)))]
+    k = math.ceil(len(V2) / MAXV) + 1
+    cen = V2[T].mean(axis=1)
+    order = np.argsort(cen[:, 0] if (b[2] - b[0]) >= (b[3] - b[1]) else cen[:, 1])
+    out = []
+    for sl in np.array_split(order, k):
+        used, inv_idx = np.unique(T[sl], return_inverse=True)
+        out.append((V2[used], inv_idx.reshape(-1, 3), used))
+    return out
+
+def curb_face(name, line, road_poly):
+    """vertical granite curb face along the road edge, facing the road"""
+    st = np.append(np.arange(0, line.length, 1.5), line.length)
+    P = np.array([line.interpolate(x).coords[0] for x in st])
+    if len(P) < 2: return None
+    T_ = np.gradient(P, axis=0); nn = np.linalg.norm(T_, axis=1); nn[nn == 0] = 1; T_ /= nn[:, None]
+    left = np.column_stack([-T_[:, 1], T_[:, 0]])
+    mid = len(P) // 2
+    road_left = road_poly.contains(shapely.Point(*(P[mid] + left[mid] * 0.4)))
+    zg = zat(P[:, 0], P[:, 1])
+    lo = [(x - ORIGIN[0], y - ORIGIN[1], z - 0.03) for (x, y), z in zip(P, zg)]
+    hi = [(x - ORIGIN[0], y - ORIGIN[1], z + CURB_H) for (x, y), z in zip(P, zg)]
+    n = len(P); verts = lo + hi
+    faces = [(k, k + 1, n + k + 1, n + k) if not road_left else (k, n + k, n + k + 1, k + 1) for k in range(n - 1)]
+    me = bpy.data.meshes.new(name); me.from_pydata(verts, [], faces)
+    uv = me.uv_layers.new(name="UVMap")
+    us = np.concatenate([st, st]) / TX.TILE_M["curb"]; vs = np.concatenate([np.zeros(n), np.full(n, CURB_H / TX.TILE_M["curb"])])
+    lv = np.empty(len(me.loops), dtype=int); me.loops.foreach_get("vertex_index", lv)
+    uv.data.foreach_set("uv", np.column_stack([us[lv], vs[lv]]).ravel())
+    me.materials.append(mats["curb"]); me.update()
+    ob = bpy.data.objects.new(name, me); bpy.context.collection.objects.link(ob); return ob
 minx, miny, maxx, maxy = ext.bounds
 C = a.chunk
 nx, ny = math.ceil((maxx - minx) / C), math.ceil((maxy - miny) / C)
@@ -197,30 +260,48 @@ for i in range(nx):
             tex_mats[gtag] = material(f"ortho_{gtag}", chunk_texture(f"ortho_{gtag}", gb))
         mat = tex_mats[gtag]
         rd = cell.intersection(roads)
-        gr = cell.difference(roads)
-        for kind, geom, area, seg in (("1ROAD", rd, a.road_area, a.edge_m), ("1GRASS", gr, a.terrain_area, a.edge_m)):
-            if geom.is_empty: continue
-            if kind == "1GRASS":   # dense next to roads (kerbs, embankments), coarse scenery further away
-                near = geom.intersection(road_near)
-                V2, T = tri_zoned(geom, [(near, a.terrain_area), (geom.difference(road_near), a.far_area)], seg)
-            else:
-                V2, T = tri(geom, area, seg)
-            if V2 is None or len(T) == 0: continue
-            # split if over the KN5 vertex limit
-            parts = [(V2, T)]
-            if len(V2) > MAXV:
-                k = math.ceil(len(V2) / MAXV) + 1
-                cen = V2[T].mean(axis=1)
-                order = np.argsort(cen[:, 0] if (b[2] - b[0]) >= (b[3] - b[1]) else cen[:, 1])
-                parts = []
-                for sl in np.array_split(order, k):
-                    used, inv_idx = np.unique(T[sl], return_inverse=True)
-                    parts.append((V2[used], inv_idx.reshape(-1, 3)))
-            for n, (pv, pt) in enumerate(parts):
-                nm = f"{kind}_{tag}" + (f"_{n}" if len(parts) > 1 else "")
-                make_mesh(nm, pv, pt, gb, asphalt_mat if kind == "1ROAD" else mat, world_uv=(kind == "1ROAD"))
-                stats["road_obj" if kind == "1ROAD" else "grass_obj"] += 1
-                stats["verts"] += len(pv); stats["tris"] += len(pt); stats[kind + "_tris"] = stats.get(kind + "_tris", 0) + len(pt)
+        sw = cell.intersection(side) if not side.is_empty else shapely.Polygon()
+        gr = cell.difference(roads).difference(sw)
+        # --- road surface: one mesh per material piece of the overlay; boundaries kept exact so seams stay closed
+        if not rd.is_empty:
+            for k, rm in RM.iterrows():
+                zg = rd.intersection(rm.geometry)
+                if zg.is_empty or zg.area < 0.5: continue
+                m = rm.material
+                V2, T = tri(zg, a.road_area, a.edge_m, keep_boundary=True)
+                if V2 is None or not len(T): continue
+                for n, (pv, pt, _) in enumerate(split_parts(V2, T, b)):
+                    nm = f"{PHYS[m]}_{tag}_{m}" + (f"_{n}" if n else "")
+                    make_mesh(nm, pv, pt, gb, mats[m], world_uv=True, tile_m=TX.TILE_M[m])
+                    stats["road_obj"] += 1; stats["verts"] += len(pv); stats["tris"] += len(pt)
+                    stats["1ROAD_tris"] = stats.get("1ROAD_tris", 0) + len(pt)
+        # --- sidewalks: +15 cm at the curb, easing down to the ground at the back edge
+        if not sw.is_empty and sw.area > 1:
+            V2, T = tri(sw, 20.0, 4.0, quality=False)   # thin strips: plain CDT of the outline is enough
+            if V2 is not None and len(T):
+                pts = shapely.points(V2)
+                d_road = shapely.distance(pts, rd) if not rd.is_empty else np.full(len(V2), 99.0)
+                d_back = shapely.distance(pts, gr) if not gr.is_empty else np.full(len(V2), 99.0)
+                t = np.clip(d_road / (d_road + d_back + 1e-6), 0, 1)
+                zz = zat(V2[:, 0], V2[:, 1]) + CURB_H * (1 - t ** 3)        # flat walk, short drop at the back
+                for n, (pv, pt, ix) in enumerate(split_parts(V2, T, b)):
+                    make_mesh(f"1SIDEWALK_{tag}" + (f"_{n}" if n else ""), pv, pt, gb, mats["sidewalk"], world_uv=True,
+                              z=zz[ix], tile_m=TX.TILE_M["sidewalk"])
+                    stats["sidewalk_tris"] = stats.get("sidewalk_tris", 0) + len(pt); stats["tris"] += len(pt); stats["verts"] += len(pv)
+            for n, cl_ in enumerate(curbs.geometry[curbs.geometry.intersects(cell)]):
+                piece = cl_.intersection(cell)
+                for q, g in enumerate(getattr(piece, "geoms", [piece])):
+                    if g.geom_type == "LineString" and g.length > 1:
+                        curb_face(f"1CURB_{tag}_{n}_{q}", g, roads)
+                        stats["curb_m"] = stats.get("curb_m", 0) + round(g.length)
+        # --- terrain
+        if not gr.is_empty:
+            V2, T = tri_graded(gr, road_near, math.sqrt(a.terrain_area / 0.433), math.sqrt(a.far_area / 0.433), a.edge_m)
+            if V2 is not None and len(T):
+                for n, (pv, pt, _) in enumerate(split_parts(V2, T, b)):
+                    make_mesh(f"1GRASS_{tag}" + (f"_{n}" if n else ""), pv, pt, gb, mat)
+                    stats["grass_obj"] += 1; stats["verts"] += len(pv); stats["tris"] += len(pt)
+                    stats["1GRASS_tris"] = stats.get("1GRASS_tris", 0) + len(pt)
 
 # ---------- bridge decks (from 12_bridges.py) ----------
 # The lidar is bridge-removed, so decks follow a profile built from the approach grades instead of the DEM.
@@ -228,7 +309,7 @@ from shapely.geometry import Point as _P
 from shapely.ops import substring as _sub
 decks = gpd.read_file(WORK / "bridges.gpkg", layer="decks")
 decks = decks[decks.geometry.intersects(ext)]
-concrete = material("bridge_concrete", color=(0.55, 0.54, 0.52, 1))
+concrete = material("bridge_concrete", TEX["curb"])
 BLEND_M = 4.0   # crossfall blends from DEM to the profile over the first/last 4 m
 
 def strip_mesh(name, left, right, mat, ob_hide=False):
@@ -274,8 +355,11 @@ for _, d in decks.iterrows():
     me = bpy.data.meshes.new(f"1ROAD_{tag}"); me.from_pydata(co.tolist(), [], T.tolist())
     uv = me.uv_layers.new(name="UVMap")
     lv = np.empty(len(me.loops), dtype=int); me.loops.foreach_get("vertex_index", lv)
-    u = (V2[:, 0] - ORIGIN[0]) / ASPHALT_TILE_M; v = (V2[:, 1] - ORIGIN[1]) / ASPHALT_TILE_M
-    uv.data.foreach_set("uv", np.column_stack([u[lv], v[lv]]).ravel()); me.materials.append(asphalt_mat); me.update()
+    u = (V2[:, 0] - ORIGIN[0]) / ASPHALT_TILE_M; v = (V2[:, 1] - ORIGIN[1]) / ASPHALT_TILE_M   # 8 m tiles (new/arterial)
+    uv.data.foreach_set("uv", np.column_stack([u[lv], v[lv]]).ravel())
+    st_ = int(d.SURFACE_TP or 6) if d.SURFACE_TP == d.SURFACE_TP else 6; rt_ = int(d.RDTYPE) if d.RDTYPE == d.RDTYPE else 4
+    dm = "asphalt_new" if rt_ in (1, 2, 3, 7) else "asphalt_arterial" if rt_ == 4 else "asphalt_worn"
+    me.materials.append(mats[dm]); me.update()
     ob = bpy.data.objects.new(me.name, me); bpy.context.collection.objects.link(ob)
     # structure only over the true span (+1 m onto the abutments)
     # structure wherever the deck floats >0.3 m above the (bridge-removed) ground, at least the OSM span
@@ -306,12 +390,12 @@ from mathutils.bvhtree import BVHTree
 from mathutils import Vector
 rv, rp = [], []
 for ob in bpy.data.objects:
-    if ob.type == "MESH" and ob.name.startswith("1ROAD"):
+    if ob.type == "MESH" and ob.name.startswith(("1ROAD", "1WORN", "1CHIPSEAL", "1GRAVEL", "1DIRT")):
         off = len(rv); rv.extend(v.co[:] for v in ob.data.vertices); rp.extend([off + i for i in p.vertices] for p in ob.data.polygons)
 bvh = BVHTree.FromPolygons(rv, rp) if rv else None
 mk = gpd.read_file(WORK / "markings.gpkg", layer="lines")
 mk = mk[mk.geometry.intersects(ext)]
-mats = {"white": material("line_white", color=(0.85, 0.85, 0.82, 1)), "yellow": material("line_yellow", color=(0.85, 0.65, 0.12, 1))}
+line_mats = {"white": material("line_white", TEX["paint_white"]), "yellow": material("line_yellow", TEX["paint_yellow"])}
 groups = {}
 for _, m in mk.iterrows():
     line = m.geometry
@@ -342,7 +426,7 @@ for (color, i, j), strips in groups.items():
     for left, right in strips:
         n = len(left); o = len(verts); verts += left + right
         faces += [(o + k, o + n + k, o + n + k + 1, o + k + 1) for k in range(n - 1)]
-    me = bpy.data.meshes.new(f"LINES_{color}_c{i:02d}_{j:02d}"); me.from_pydata(verts, [], faces); me.materials.append(mats[color]); me.update()
+    me = bpy.data.meshes.new(f"LINES_{color}_c{i:02d}_{j:02d}"); me.from_pydata(verts, [], faces); me.materials.append(line_mats[color]); me.update()
     ob = bpy.data.objects.new(me.name, me); bpy.context.collection.objects.link(ob)
 stats["marking_objs"] = len(groups)
 
@@ -352,7 +436,7 @@ prof = [(-0.30, 0), (0.30, 0), (0.30, 0.08), (0.10, 0.33), (0.075, 0.81), (-0.07
 lines = gpd.read_file(WORK / "barriers.gpkg", layer="lines")
 bm = lines if a.ramps else lines[lines.kind == "town_line"]
 bm = bm[bm.geometry.intersects(ext)]
-wall_mat = material("jersey_concrete", color=(0.75, 0.74, 0.70, 1))
+wall_mat = material("jersey_concrete", TEX["sidewalk"])
 SEG = 3.0
 for _, r in bm.iterrows():
     (x0, y0), (x1, y1) = r.geometry.coords[0], r.geometry.coords[-1]
@@ -402,7 +486,10 @@ r1 = r1 if len(r1) else cl
 m1 = shapely.ops.linemerge(r1.union_all())
 m1 = max(getattr(m1, "geoms", [m1]), key=lambda g: g.intersection(ext).length)
 seg = m1.intersection(ext)
-if seg.geom_type != "LineString": seg = max(getattr(seg, "geoms", [seg]), key=lambda g: g.length)
+if seg.geom_type != "LineString": seg = max(getattr(seg, "geoms", [seg]), key=lambda g: g.length) if not seg.is_empty else seg
+if seg.is_empty or seg.length < 300:   # small test windows without Route 1: use the longest road inside
+    inside = cl.geometry.intersection(ext)
+    seg = max([g for geom in inside for g in getattr(geom, "geoms", [geom]) if g.geom_type == "LineString"], key=lambda g: g.length)
 N_SPAWN = 12   # pit boxes / grid slots = max cars in a session
 
 def empty(name, d, side=0.0, up=1.0):

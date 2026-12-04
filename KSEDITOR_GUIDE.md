@@ -8,10 +8,10 @@ Expect about 30-45 minutes the first time, and about 5 minutes for later rebuild
 ac_track/
   kseditor_input/        <- load this in KsEditor
     saugus.fbx
-    texture/             (17 aerial-photo textures + asphalt.jpg)
+    texture/             (17 aerial-photo textures + road, sidewalk, curb and paint textures)
   saugus/                <- this becomes  ...\assettocorsa\content\tracks\saugus\
     ui/ui_track.json, ui/preview.png, ui/outline.png
-    map.png, data/map.ini
+    map.png, data/map.ini, data/surfaces.ini
     ai/                  (empty for now)
 ```
 
@@ -30,15 +30,24 @@ ac_track/
    re-export with `--fbx-scale 0.01` (or 100).
 
 ## 3. Materials (shaders)
-Open the **Materials** tab. There are about 23 materials. Set them like this:
+Open the **Materials** tab. There are about 31 materials. Set them all to `ksPerPixel` with txDiffuse as below:
 
-| Material | Shader | Texture slot -> file | Notes |
-|---|---|---|---|
-| `ortho_g*` (17 of them) | `ksPerPixel` | txDiffuse -> `ortho_g*.jpg` | aerial photo on the terrain |
-| `asphalt` | `ksPerPixel` | txDiffuse -> `asphalt.jpg` | road surface, tiles every 8 m |
-| `line_white`, `line_yellow` | `ksPerPixel` | txDiffuse -> any small white texture | set ksDiffuse to the colour; lines sit 3 cm above the road |
-| `bridge_concrete`, `jersey_concrete` | `ksPerPixel` | txDiffuse -> `asphalt.jpg` (temporary) | tint light grey with ksDiffuse |
-| `invisible_wall` | any | any | **select objects `1WALL_TOWNLINE_*` and untick "Renderable"** (keep them, they are the out-of-town wall) |
+| Material | txDiffuse file | What it is |
+|---|---|---|
+| `ortho_g*` (17 of them) | `ortho_g*.jpg` | aerial photo on the terrain |
+| `asphalt_new` | `asphalt_new.jpg` | Route 1, ramps, numbered routes, bridge decks |
+| `asphalt_arterial` | `asphalt_arterial.jpg` | main roads (Essex St, Central St, Lincoln Ave...) |
+| `asphalt_worn` | `asphalt_worn.jpg` | side streets: older, cracked and patched |
+| `chipseal`, `gravel`, `dirt` | same-name `.jpg` | the unpaved and surface-treated streets |
+| `sidewalk` | `sidewalk.jpg` | concrete sidewalks |
+| `curb` | `curb.jpg` | granite curb faces (also used for bridge slabs) |
+| `jersey_concrete`, `bridge_concrete` | `sidewalk.jpg` / `curb.jpg` | barriers, bridges |
+| `line_white`, `line_yellow` | `paint_white.jpg` / `paint_yellow.jpg` | lane markings |
+| `invisible_wall` | any | **select objects `1WALL_TOWNLINE_*` and untick "Renderable"** (keep them, they are the out-of-town wall) |
+
+Physics comes from the object names, not the materials: `1ROAD` (new asphalt), `1WORN`, `1CHIPSEAL`, `1GRAVEL`, `1DIRT`,
+`1CURB`, `1SIDEWALK`, `1GRASS`, `1WALL`. The track's `data/surfaces.ini` (already in the track folder) defines the
+custom ones. Worn asphalt is slightly lumpy, and gravel and dirt have less grip and get dusty.
 
 Tips:
 - Multi-select all `ortho_g*` materials and set the shader once.
@@ -60,6 +69,7 @@ Tips:
    - Bridges: drive over Essex St, Main St and Walnut St over Route 1, then under them on Route 1.
    - FPS. If it's low, say so: terrain density is one setting (`--terrain-area`, `--far-area`).
    - Anything floating, sunk, or with a hole.
+   - Curbs: you should feel a sharp 15 cm bump driving onto a sidewalk. Tell me if it's too harsh or doesn't register.
 
 ## 6. AI line (optional, for traffic or AI opponents later)
 In Content Manager or AC, use the AI-line recording app on a lap you choose (for example a Route 1 to Essex St to Main St loop).
@@ -69,4 +79,6 @@ This writes `ai\fast_lane.ai`. For free roam with nobody else, you can skip it.
 - No 3D buildings or trees yet. The aerial photo is draped on the ground, so roofs are flat images.
 - Bridge undersides are simple concrete slabs, and the aerial photo under each bridge still shows the deck.
 - Lane markings stop 12 m short of junctions. There are no crosswalks or stop bars yet.
+- Curbs have no driveway cuts yet, so pulling into a driveway means driving over the curb.
+- Road textures are generated per road type. They aren't photos of the real patches on each street.
 - Some MassDOT roads are private (condo loops, etc.) and are included. Parking lots are drivable as grass physics.
