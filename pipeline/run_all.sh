@@ -10,5 +10,7 @@ python3 05_barriers.py        # town-line crossings + Route 1 ramp points
 python3 10_road_network.py    # road centerlines w/ widths, dissolved road surface, smoothed DEM
 python3 12_bridges.py         # bridge decks rebuilt from approach grades (lidar is bridge-removed)
 python3 13_barrier_lines.py   # barrier points -> full-width barrier lines
+python3 14_markings.py        # lane markings from MassDOT lane data
 python3 blender/build_track.py --name saugus "$@"   # -> out/saugus.fbx + out/texture_saugus/
 python3 blender/render_preview.py ../out/saugus.blend ../out/saugus_preview.png
+python3 20_ac_track_folder.py # AC track folder + KsEditor input

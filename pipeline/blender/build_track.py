@@ -32,8 +32,10 @@ ap.add_argument("--edge-m", type=float, default=3.0, help="vertex spacing along 
 ap.add_argument("--min-angle", type=float, default=20, help="triangle quality (min angle, deg); lower = faster size grading")
 ap.add_argument("--road-area", type=float, default=5.0, help="max triangle area m2 for road surface")
 ap.add_argument("--tex-res", type=float, default=0.5, help="orthophoto texture metres/pixel")
+ap.add_argument("--tex-group", type=int, default=4, help="chunks per orthophoto texture side (4 x 500 m at 0.5 m = 4096 px)")
 ap.add_argument("--ramps", action="store_true", help="also place barriers on Route 1 ramps")
 ap.add_argument("--name", default="saugus")
+ap.add_argument("--fbx-scale", type=float, default=1.0, help="FBX global scale (use 0.01 if KsEditor shows the track 100x too big)")
 a = ap.parse_args(argv)
 MAXV = 60000
 DASH_M, GAP_M = 3.0, 9.0
@@ -173,7 +175,9 @@ def material(name, img_path=None, color=(0.3, 0.3, 0.3, 1)):
 
 # ---------- build ----------
 bpy.ops.wm.read_factory_settings(use_empty=True)
+for old in (OUT / f"texture_{a.name}").glob("ortho_*.jpg"): old.unlink()   # stale textures from earlier builds of this name
 asphalt_mat = material("asphalt", asphalt_texture())
+tex_mats = {}
 minx, miny, maxx, maxy = ext.bounds
 C = a.chunk
 nx, ny = math.ceil((maxx - minx) / C), math.ceil((maxy - miny) / C)
@@ -184,8 +188,14 @@ for i in range(nx):
         cell = box(*b).intersection(ext)
         if cell.is_empty or cell.area < 10: continue
         tag = f"c{i:02d}_{j:02d}"
-        tex = chunk_texture(f"ortho_{tag}", b)
-        mat = material(f"ortho_{tag}", tex)
+        # one orthophoto texture per group of TEX_GROUP x TEX_GROUP chunks keeps the material count low for KsEditor
+        gi, gj = i // a.tex_group, j // a.tex_group
+        gb = (minx + gi * C * a.tex_group, miny + gj * C * a.tex_group,
+              minx + (gi + 1) * C * a.tex_group, miny + (gj + 1) * C * a.tex_group)
+        gtag = f"g{gi}_{gj}"
+        if gtag not in tex_mats:
+            tex_mats[gtag] = material(f"ortho_{gtag}", chunk_texture(f"ortho_{gtag}", gb))
+        mat = tex_mats[gtag]
         rd = cell.intersection(roads)
         gr = cell.difference(roads)
         for kind, geom, area, seg in (("1ROAD", rd, a.road_area, a.edge_m), ("1GRASS", gr, a.terrain_area, a.edge_m)):
@@ -208,7 +218,7 @@ for i in range(nx):
                     parts.append((V2[used], inv_idx.reshape(-1, 3)))
             for n, (pv, pt) in enumerate(parts):
                 nm = f"{kind}_{tag}" + (f"_{n}" if len(parts) > 1 else "")
-                make_mesh(nm, pv, pt, b, asphalt_mat if kind == "1ROAD" else mat, world_uv=(kind == "1ROAD"))
+                make_mesh(nm, pv, pt, gb, asphalt_mat if kind == "1ROAD" else mat, world_uv=(kind == "1ROAD"))
                 stats["road_obj" if kind == "1ROAD" else "grass_obj"] += 1
                 stats["verts"] += len(pv); stats["tris"] += len(pt); stats[kind + "_tris"] = stats.get(kind + "_tris", 0) + len(pt)
 
@@ -386,27 +396,43 @@ for g in parts:
 
 # ---------- AC spawn / timing empties ----------
 # start on Route 1 northbound near the middle of town; AC empties point along local -Y in Blender => rotate to heading
-cl = gpd.read_file(WORK / "roads.gpkg", layer="centerlines")
+cl = gpd.read_file(WORK / "roads.gpkg", layer="centerlines_ground")   # ground pieces only (DEM is valid there)
 r1 = cl[cl.is_route1 & ~cl.is_ramp & (cl.ROUTE_DIRE == "NB")]
-r1 = r1[r1.geometry.within(ext)] if len(r1[r1.geometry.within(ext)]) else cl[cl.geometry.within(ext)]
-seg = r1.loc[r1.length.idxmax()].geometry
-def empty(name, d, side=0.0):
-    p = seg.interpolate(d); q = seg.interpolate(min(d + 2, seg.length))
-    hd = math.atan2(q.x - p.x, q.y - p.y)
-    off = np.array([math.cos(hd), -math.sin(hd)]) * side
+r1 = r1 if len(r1) else cl
+m1 = shapely.ops.linemerge(r1.union_all())
+m1 = max(getattr(m1, "geoms", [m1]), key=lambda g: g.intersection(ext).length)
+seg = m1.intersection(ext)
+if seg.geom_type != "LineString": seg = max(getattr(seg, "geoms", [seg]), key=lambda g: g.length)
+N_SPAWN = 12   # pit boxes / grid slots = max cars in a session
+
+def empty(name, d, side=0.0, up=1.0):
+    """AC wants spawn pivots Y-up, Z-forward. With the FBX export below (forward -Z, up Y), Blender +Z -> AC +Y and
+    Blender -Y -> AC +Z, so the empty's local -Y must point along the direction of travel: yaw = pi - heading."""
+    d = min(max(d, 0), seg.length - 2)
+    p = seg.interpolate(d); q = seg.interpolate(d + 2)
+    hd = math.atan2(q.x - p.x, q.y - p.y)                 # clockwise from north
+    off = np.array([math.cos(hd), -math.sin(hd)]) * side  # +side = right of travel
     x, y = p.x + off[0], p.y + off[1]
     e = bpy.data.objects.new(name, None); bpy.context.collection.objects.link(e)
-    e.location = (x - ORIGIN[0], y - ORIGIN[1], float(zat(x, y)) + 0.5)
-    e.rotation_euler = (math.radians(90), 0, -hd)   # FBX export maps Blender Z-up to AC Y-up
+    e.empty_display_type = "ARROWS"
+    e.location = (x - ORIGIN[0], y - ORIGIN[1], float(zat(x, y)) + up)
+    e.rotation_euler = (0, 0, math.pi - hd)
+# NB direction: make sure seg runs northwards
+if seg.coords[-1][1] < seg.coords[0][1]: seg = shapely.reverse(seg)
 mid = seg.length / 2
-empty("AC_START_0", mid); empty("AC_PIT_0", mid - 10); empty("AC_HOTLAP_START_0", mid - 40)
-empty("AC_TIME_0_L", mid + 30, -8); empty("AC_TIME_0_R", mid + 30, 8)
+lanes_off = (-1.75, 1.75)   # two lanes, staggered grid
+for k in range(N_SPAWN):
+    empty(f"AC_START_{k}", mid - 8 * k, lanes_off[k % 2])
+    empty(f"AC_PIT_{k}", mid - 8 * k - 120, lanes_off[k % 2])
+empty("AC_HOTLAP_START_0", mid - 250)
+empty("AC_TIME_0_L", mid + 30, -9); empty("AC_TIME_0_R", mid + 30, 9)
+empty("AC_TIME_1_L", mid + 230, -9); empty("AC_TIME_1_R", mid + 230, 9)
 
 OUT.mkdir(exist_ok=True)
 blend = OUT / f"{a.name}.blend"; fbx = OUT / f"{a.name}.fbx"
 bpy.ops.wm.save_as_mainfile(filepath=str(blend), compress=True)
-bpy.ops.export_scene.fbx(filepath=str(fbx), use_selection=False, apply_unit_scale=True, apply_scale_options="FBX_SCALE_ALL",
-                         axis_forward="-Z", axis_up="Y", path_mode="RELATIVE", embed_textures=False, mesh_smooth_type="FACE")
+bpy.ops.export_scene.fbx(filepath=str(fbx), use_selection=False, global_scale=a.fbx_scale, apply_unit_scale=True, apply_scale_options="FBX_SCALE_ALL",
+                         axis_forward="-Z", axis_up="Y", path_mode="STRIP", embed_textures=False, mesh_smooth_type="FACE")
 with open(OUT / f"{a.name}_origin.txt", "w") as f:
     f.write(f"EPSG:6348 origin of local coordinates: {ORIGIN[0]:.1f} {ORIGIN[1]:.1f}\n")
 print("chunks", nx * ny, stats, "barriers", len(bm), "->", fbx)

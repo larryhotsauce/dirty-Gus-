@@ -31,13 +31,17 @@ origin near the town centre (see `out/saugus_origin.txt`).
 - `AC_START_0`, `AC_PIT_0`, `AC_HOTLAP_START_0`, `AC_TIME_0_L/R` placed on Route 1 northbound
 - Every mesh is under 60k vertices (KN5 limit)
 
+## Phase 2 additions (v0.2)
+- `12_bridges.py`: 16 road bridges rebuilt (the lidar is bridge-removed). OSM bridge flags are matched to MassDOT centerlines, and each deck is a cubic profile between the approach grades. Every overpass gets about 6 m of clearance (report: `out/bridges.csv`). Decks get parapets (`1WALL_BRnnn_L/R`), slabs and abutments.
+- Graded terrain: dense within 15 m of roads, coarse beyond. 6.4M -> 2.3M triangles (`--terrain-area`, `--far-area`, `--near-m`, `--edge-m`).
+- `14_markings.py`: 162 km of lane markings from MassDOT lane counts, and a procedural asphalt texture on all roads.
+- 12 spawn and pit slots on Route 1 NB, plus two timing lines.
+- `20_ac_track_folder.py`: AC track folder (ui, map.png + map.ini) and a KsEditor input folder. See `KSEDITOR_GUIDE.md`.
+
 ## Known gaps (next phase)
-- Bridges and overpasses: lidar bare earth removes bridge decks, so Route 1 over Essex St / Main St and the
-  Route 107 river bridges currently follow the ground. Needs bridge decks from OSM `is_bridge` + MassDOT structures.
 - Route 1 NB and SB carriageways merge into one surface where the median is narrow.
-- Roads are textured with the aerial photo; asphalt shader, lane markings, kerbs still to do.
+- Kerbs, crosswalks and stop bars are still to do.
 - No 3D buildings or trees yet (Overture footprints with heights are already downloaded: 15.5k buildings).
-- Terrain is ~6.4M triangles total; will need LODs or coarser terrain away from roads for good FPS.
 
 ## Needs a Windows PC with Assetto Corsa
 - KsEditor: import `saugus.fbx`, set shaders (ksPerPixel for terrain/road), hide `1WALL_TOWNLINE_*`, export KN5
