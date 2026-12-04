@@ -30,7 +30,7 @@ ac_track/
    re-export with `--fbx-scale 0.01` (or 100).
 
 ## 3. Materials (shaders)
-Open the **Materials** tab. There are about 31 materials. Set them all to `ksPerPixel` with txDiffuse as below:
+Open the **Materials** tab. There are about 35 materials. Set them all to `ksPerPixel` with txDiffuse as below:
 
 | Material | txDiffuse file | What it is |
 |---|---|---|
@@ -43,6 +43,9 @@ Open the **Materials** tab. There are about 31 materials. Set them all to `ksPer
 | `curb` | `curb.jpg` | granite curb faces (also used for bridge slabs) |
 | `jersey_concrete`, `bridge_concrete` | `sidewalk.jpg` / `curb.jpg` | barriers, bridges |
 | `line_white`, `line_yellow` | `paint_white.jpg` / `paint_yellow.jpg` | lane markings |
+| `trees` | `trees.png` | **shader `ksPerPixelAT`** (alpha test) so the leaves are cut out; 100k trees as crossed cards |
+| `sign_atlas_0`, `sign_atlas_1` | `sign_atlas_0.png` / `_1.png` | street-name sign blades |
+| `sign_post` | `curb.jpg` | sign posts |
 | `invisible_wall` | any | **select objects `1WALL_TOWNLINE_*` and untick "Renderable"** (keep them, they are the out-of-town wall) |
 
 Physics comes from the object names, not the materials: `1ROAD` (new asphalt), `1WORN`, `1CHIPSEAL`, `1GRAVEL`, `1DIRT`,
@@ -62,21 +65,27 @@ Tips:
 
 ## 5. First drive
 1. In Content Manager, go to Drive > Practice, pick track **Saugus, MA** and any road car, then Go.
-2. You spawn on **Route 1 northbound** near the middle of town. There are 12 pit and grid slots, so up to 12 cars.
+2. You spawn in **Saugus Center**, on Central St just north of the Central / Main / Hamilton St junction by Town Hall, facing south into the centre. There are 12 slots in single file, so up to 12 cars.
 3. Things to check and report back:
-   - Car faces north up Route 1, not sideways or backwards (spawn rotation).
+   - The car faces south down Central St toward the centre, not sideways or backwards (spawn rotation).
    - Driving onto grass or lots works, and you can't leave town (invisible wall plus jersey barriers at every road out).
    - Bridges: drive over Essex St, Main St and Walnut St over Route 1, then under them on Route 1.
    - FPS. If it's low, say so: terrain density is one setting (`--terrain-area`, `--far-area`).
    - Anything floating, sunk, or with a hole.
    - Curbs: you should feel a sharp 15 cm bump driving onto a sidewalk. Tell me if it's too harsh or doesn't register.
 
+## Finding your way
+- The in-game map (`map.png`) names the main roads and marks Saugus Center. Content Manager's map app and the CSP minimap both use it.
+- `saugus_street_map.png` names every street. Put it on a second screen or phone.
+- Every junction of two named streets has a green street-name sign (491 of them).
+- Trees, signs and markings have no collision. You can't hit a tree, which keeps free roam forgiving.
+
 ## 6. AI line (optional, for traffic or AI opponents later)
 In Content Manager or AC, use the AI-line recording app on a lap you choose (for example a Route 1 to Essex St to Main St loop).
 This writes `ai\fast_lane.ai`. For free roam with nobody else, you can skip it.
 
 ## Known limits of v0.2
-- No 3D buildings or trees yet. The aerial photo is draped on the ground, so roofs are flat images.
+- No 3D buildings yet. The aerial photo is draped on the ground, so roofs are flat images. Trees are 3-card billboards from lidar positions and heights.
 - Bridge undersides are simple concrete slabs, and the aerial photo under each bridge still shows the deck.
 - Lane markings stop 12 m short of junctions. There are no crosswalks or stop bars yet.
 - Curbs have no driveway cuts yet, so pulling into a driveway means driving over the curb.

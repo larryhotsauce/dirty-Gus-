@@ -111,3 +111,41 @@ if __name__ == "__main__":
     from pathlib import Path
     p = make_all(Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/tex"))
     print(p)
+
+def tree_atlas(path, seed=7):
+    """RGBA 1024x1024 atlas: left half = deciduous (summer canopy), right half = evergreen (conifer).
+    Used on crossed vertical cards; alpha-tested in AC (ksPerPixelAT)."""
+    rng = np.random.default_rng(seed)
+    W, H = 512, 1024
+    def card(kind):
+        img = np.zeros((H, W, 4), float)
+        yy, xx = np.mgrid[0:H, 0:W]
+        cx = W / 2
+        # trunk
+        tw = 18 if kind == "deciduous" else 14
+        trunk = (abs(xx - cx) < tw / 2) & (yy > H * 0.55)
+        img[trunk] = [70, 55, 40, 255]
+        n = _noise(rng, 0.02, n=1024)[:H, :W]; n2 = _noise(rng, 0.25, n=1024)[:H, :W]
+        if kind == "deciduous":
+            # canopy: union of soft blobs
+            mask = np.zeros((H, W))
+            for _ in range(18):
+                bx = cx + rng.normal(0, 60); by = H * 0.33 + rng.normal(0, 70); br = rng.uniform(80, 130)
+                mask = np.maximum(mask, 1 - np.hypot(xx - bx, yy - by) / br)
+            mask = np.where(mask > 0, mask + 0.18 * n2 + 0.10 * n, mask)
+            leaf = mask > 0.12
+            g = 70 + 25 * n + 30 * n2 + 40 * np.clip(mask, 0, 1)
+            col = np.stack([g * 0.55, g * 0.95, g * 0.40], -1)
+        else:
+            # conifer: stacked tapering cone with ragged edge
+            rel = (yy - H * 0.04) / (H * 0.88)
+            half = np.clip(rel, 0, 1) * W * 0.46 * (1 + 0.12 * np.sin(rel * 60))
+            mask = (half - abs(xx - cx)) / 30 + 0.35 * n2 + 0.2 * n
+            leaf = (mask > 0) & (rel > 0) & (rel < 1)
+            g = 55 + 20 * n + 25 * n2
+            col = np.stack([g * 0.45, g * 0.85, g * 0.50], -1)
+        img[leaf, :3] = col[leaf]; img[leaf, 3] = 255
+        return img
+    atlas = np.concatenate([card("deciduous"), card("evergreen")], axis=1)
+    Image.fromarray(np.clip(atlas, 0, 255).astype(np.uint8), "RGBA").save(path)
+    return path

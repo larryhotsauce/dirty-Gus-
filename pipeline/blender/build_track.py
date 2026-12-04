@@ -36,6 +36,9 @@ ap.add_argument("--tex-res", type=float, default=0.5, help="orthophoto texture m
 ap.add_argument("--tex-group", type=int, default=4, help="chunks per orthophoto texture side (4 x 500 m at 0.5 m = 4096 px)")
 ap.add_argument("--ramps", action="store_true", help="also place barriers on Route 1 ramps")
 ap.add_argument("--name", default="saugus")
+ap.add_argument("--no-trees", action="store_true")
+ap.add_argument("--start-street", default="CENTRAL STREET")
+ap.add_argument("--start-xy", default="334769,4703349", help="EPSG:6348 point the grid lines up behind (Saugus Center)")
 ap.add_argument("--fbx-scale", type=float, default=1.0, help="FBX global scale (use 0.01 if KsEditor shows the track 100x too big)")
 a = ap.parse_args(argv)
 MAXV = 60000
@@ -458,6 +461,99 @@ for _, r in bm.iterrows():
     me = bpy.data.meshes.new(f"1WALL_{r.id}"); me.from_pydata(verts, [], faces); me.materials.append(wall_mat); me.update()
     ob = bpy.data.objects.new(f"1WALL_{r.id}", me); bpy.context.collection.objects.link(ob)
 
+# ---------- trees (16_trees.py): 3 crossed alpha cards per tree, grouped per chunk, no physics ----------
+tree_file = WORK / "trees.gpkg"
+if tree_file.exists() and not a.no_trees:
+    trees = gpd.read_file(tree_file, layer="trees")
+    trees = trees[trees.geometry.within(ext)]
+    tpng = TX.tree_atlas(OUT / f"texture_{a.name}" / "trees.png")
+    tmat = material("trees", tpng)
+    tn = tmat.node_tree.nodes; tex = [n for n in tn if n.type == "TEX_IMAGE"][0]
+    tmat.node_tree.links.new(tex.outputs["Alpha"], tn["Principled BSDF"].inputs["Alpha"])
+    rng = np.random.default_rng(11)
+    tx, ty = trees.geometry.x.values, trees.geometry.y.values
+    tz = zat(tx, ty)
+    gi_ = ((tx - minx) // C).astype(int); gj_ = ((ty - miny) // C).astype(int)
+    for (ci, cj) in sorted(set(zip(gi_, gj_))):
+        sel = np.where((gi_ == ci) & (gj_ == cj))[0]
+        verts, faces, uvs = [], [], []
+        for k in sel:
+            r = trees.iloc[k]; h = float(r.height_m); w = float(r.crown_r) * 2.2
+            ev = r.kind == "evergreen"
+            u0, u1 = (0.5, 1.0) if ev else (0.0, 0.5)
+            if not ev: w = max(w, h * 0.45)
+            rot = rng.uniform(0, math.pi)
+            for c3 in range(3):
+                ang = rot + c3 * math.pi / 3
+                dx, dy = math.cos(ang) * w / 2, math.sin(ang) * w / 2
+                x0, y0 = tx[k] - ORIGIN[0], ty[k] - ORIGIN[1]; z0 = float(tz[k]) - 0.2
+                b = len(verts)
+                verts += [(x0 - dx, y0 - dy, z0), (x0 + dx, y0 + dy, z0), (x0 + dx, y0 + dy, z0 + h), (x0 - dx, y0 - dy, z0 + h)]
+                faces.append((b, b + 1, b + 2, b + 3))
+                uvs += [(u0, 0), (u1, 0), (u1, 1), (u0, 1)]
+        if not faces: continue
+        for part in range(0, len(faces), 14000):          # 4 verts per card -> < 60k verts per object
+            fs = faces[part:part + 14000]; base = fs[0][0]
+            vs = verts[base:fs[-1][3] + 1]; us = uvs[base:fs[-1][3] + 1]
+            me = bpy.data.meshes.new(f"TREES_c{ci:02d}_{cj:02d}_{part // 14000}")
+            me.from_pydata(vs, [], [tuple(v - base for v in f) for f in fs])
+            uv = me.uv_layers.new(name="UVMap"); lv = np.empty(len(me.loops), dtype=int); me.loops.foreach_get("vertex_index", lv)
+            uv.data.foreach_set("uv", np.array(us)[lv].ravel()); me.materials.append(tmat); me.update()
+            ob = bpy.data.objects.new(me.name, me); bpy.context.collection.objects.link(ob)
+    stats["trees"] = len(trees)
+
+# ---------- street-name signs (17_signs.py) ----------
+sign_file = WORK / "signs.gpkg"
+if sign_file.exists():
+    import shutil
+    signs = gpd.read_file(sign_file, layer="signs"); signs = signs[signs.geometry.within(ext)]
+    cells = json.loads((WORK / "sign_atlas.json").read_text())
+    smats = {}
+    for n in sorted({c["atlas"] for c in cells.values()}):
+        dstp = OUT / f"texture_{a.name}" / f"sign_atlas_{n}.png"; shutil.copy2(WORK / f"sign_atlas_{n}.png", dstp)
+        smats[n] = material(f"sign_atlas_{n}", dstp)
+    post_mat = material("sign_post", TEX["curb"])
+    def box(cx_, cy_, z0, hd, L, T, Hh):
+        """oriented box: length L along heading hd (deg cw from north), thickness T, height Hh; returns 8 verts"""
+        h = math.radians(hd); ax = np.array([math.sin(h), math.cos(h)]); nx_ = np.array([ax[1], -ax[0]])
+        out = []
+        for zz in (z0, z0 + Hh):
+            for sl, st_ in ((-1, -1), (1, -1), (1, 1), (-1, 1)):
+                p = np.array([cx_, cy_]) + ax * sl * L / 2 + nx_ * st_ * T / 2
+                out.append((p[0] - ORIGIN[0], p[1] - ORIGIN[1], zz))
+        return out
+    BOXF = [(0, 3, 2, 1), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+    groups = {}
+    for _, r in signs.iterrows():
+        x, y = r.geometry.x, r.geometry.y; z = float(zat(x, y)) + CURB_H
+        gk = (int((x - minx) // C), int((y - miny) // C))
+        pv, pf = groups.setdefault((gk, "post"), ([], [], []))[:2]
+        b = len(pv); pv += box(x, y, z, 0, 0.06, 0.06, 2.95); pf += [tuple(b + i for i in f) for f in BOXF]
+        for name, hd, zb in ((r.name_a, r.heading_a, 2.62), (r.name_b, r.heading_b, 2.84)):
+            c = cells.get(name)
+            if c is None: continue
+            # blade centred over the post, reading along the street it names
+            hrad = math.radians(hd); off = np.array([math.sin(hrad), math.cos(hrad)]) * 0.42
+            vv, ff, uu = groups.setdefault((gk, c["atlas"]), ([], [], []))
+            b = len(vv); vv += box(x + off[0], y + off[1], z + zb, hd, 0.92, 0.025, 0.2)
+            ff += [tuple(b + i for i in f) for f in BOXF]
+            U0, U1, V0, V1 = c["u0"], c["u1"], c["v0"], c["v1"]
+            for fi, f in enumerate(BOXF):
+                if fi in (2, 4):   # the two broad faces carry the name
+                    uu += [(U0, V0), (U1, V0), (U1, V1), (U0, V1)] if fi == 2 else [(U0, V0), (U1, V0), (U1, V1), (U0, V1)]
+                else:
+                    uu += [(U0, V0)] * 4
+    for (gk, kind), (vv, ff, uu) in groups.items():
+        me = bpy.data.meshes.new(f"SIGN_c{gk[0]:02d}_{gk[1]:02d}_{kind}")
+        me.from_pydata(vv, [], ff)
+        if kind != "post":
+            uv = me.uv_layers.new(name="UVMap"); uv.data.foreach_set("uv", np.array(uu, float).ravel())
+            me.materials.append(smats[kind])
+        else:
+            me.materials.append(post_mat)
+        me.update(); ob = bpy.data.objects.new(me.name, me); bpy.context.collection.objects.link(ob)
+    stats["signs"] = len(signs)
+
 # ---------- invisible perimeter wall on the town line ----------
 # keeps cars from driving across grass/lots out of town. Mark these objects not renderable in KsEditor.
 ring = shapely.segmentize(max(getattr(town, "geoms", [town]), key=lambda g: g.area).exterior, 4.0).intersection(ext)
@@ -481,13 +577,40 @@ for g in parts:
 # ---------- AC spawn / timing empties ----------
 # start on Route 1 northbound near the middle of town; AC empties point along local -Y in Blender => rotate to heading
 cl = gpd.read_file(WORK / "roads.gpkg", layer="centerlines_ground")   # ground pieces only (DEM is valid there)
-r1 = cl[cl.is_route1 & ~cl.is_ramp & (cl.ROUTE_DIRE == "NB")]
-r1 = r1 if len(r1) else cl
-m1 = shapely.ops.linemerge(r1.union_all())
-m1 = max(getattr(m1, "geoms", [m1]), key=lambda g: g.intersection(ext).length)
-seg = m1.intersection(ext)
-if seg.geom_type != "LineString": seg = max(getattr(seg, "geoms", [seg]), key=lambda g: g.length) if not seg.is_empty else seg
-if seg.is_empty or seg.length < 300:   # small test windows without Route 1: use the longest road inside
+# Start in Saugus Center: grid on Central St just north of the Central / Main / Hamilton St junction by Town Hall,
+# cars facing south into the centre. --start-street / --start-xy move it.
+cx, cy = map(float, a.start_xy.split(","))
+cand = [g for g in cl[cl.STREETNAME == a.start_street].geometry if g.geom_type == "LineString"]
+seg = None
+def walk_street(start_pt, pieces, length, northwards=True):
+    """follow one street across junctions (MassDOT splits it at every side street), best-aligned piece each time"""
+    pts = [start_pt]; cur = start_pt; prev_dir = None; used = set(); total = 0.0
+    while total < length:
+        best = None
+        for i, g in enumerate(pieces):
+            if i in used: continue
+            for rev in (False, True):
+                c = list(g.coords)[::-1] if rev else list(g.coords)
+                if math.dist(c[0], cur) > 3: continue
+                d = np.array(c[min(3, len(c) - 1)]) - np.array(c[0]); d /= np.linalg.norm(d) + 1e-9
+                score = d[1] if prev_dir is None and northwards else (-d[1] if prev_dir is None else float(d @ prev_dir))
+                if best is None or score > best[0]: best = (score, i, c)
+        if best is None or (prev_dir is not None and best[0] < 0.5): break
+        _, i, c = best; used.add(i); pts += c[1:]; total += shapely.LineString(c).length
+        prev_dir = np.array(c[-1]) - np.array(c[-2]); prev_dir /= np.linalg.norm(prev_dir) + 1e-9; cur = c[-1]
+    return shapely.LineString(pts) if len(pts) > 1 else None
+if cand:
+    # snap the centre to the nearest node of the street, then walk north up the street
+    nodes = [c for g in cand for c in (g.coords[0], g.coords[-1])]
+    node = min(nodes, key=lambda c: math.dist(c, (cx, cy)))
+    path = walk_street(node, cand, 340.0, northwards=True)
+    if path is not None and path.length > 150:
+        sub = shapely.ops.substring(path, 12, min(path.length, 340))
+        seg = shapely.reverse(sub)                                  # oriented toward the centre
+        if not seg.within(ext):
+            seg = seg.intersection(ext)
+            if seg.is_empty or seg.geom_type != "LineString" or seg.length < 150: seg = None
+if seg is None:   # test windows away from the centre: longest road inside
     inside = cl.geometry.intersection(ext)
     seg = max([g for geom in inside for g in getattr(geom, "geoms", [geom]) if g.geom_type == "LineString"], key=lambda g: g.length)
 N_SPAWN = 12   # pit boxes / grid slots = max cars in a session
@@ -504,16 +627,13 @@ def empty(name, d, side=0.0, up=1.0):
     e.empty_display_type = "ARROWS"
     e.location = (x - ORIGIN[0], y - ORIGIN[1], float(zat(x, y)) + up)
     e.rotation_euler = (0, 0, math.pi - hd)
-# NB direction: make sure seg runs northwards
-if seg.coords[-1][1] < seg.coords[0][1]: seg = shapely.reverse(seg)
-mid = seg.length / 2
-lanes_off = (-1.75, 1.75)   # two lanes, staggered grid
-for k in range(N_SPAWN):
-    empty(f"AC_START_{k}", mid - 8 * k, lanes_off[k % 2])
-    empty(f"AC_PIT_{k}", mid - 8 * k - 120, lanes_off[k % 2])
-empty("AC_HOTLAP_START_0", mid - 250)
-empty("AC_TIME_0_L", mid + 30, -9); empty("AC_TIME_0_R", mid + 30, 9)
-empty("AC_TIME_1_L", mid + 230, -9); empty("AC_TIME_1_R", mid + 230, 9)
+end = seg.length - 4
+for k in range(N_SPAWN):              # single file in the travel lane (right of the centreline), 8 m apart
+    empty(f"AC_START_{k}", end - 8 * k, 1.8)
+    empty(f"AC_PIT_{k}", end - 8 * k, 1.8)
+empty("AC_HOTLAP_START_0", max(end - 120, 1), 1.8)
+empty("AC_TIME_0_L", end, -6); empty("AC_TIME_0_R", end, 7)
+empty("AC_TIME_1_L", max(end - 150, 1), -6); empty("AC_TIME_1_R", max(end - 150, 1), 7)
 
 OUT.mkdir(exist_ok=True)
 blend = OUT / f"{a.name}.blend"; fbx = OUT / f"{a.name}.fbx"

@@ -12,6 +12,8 @@ python3 12_bridges.py         # bridge decks rebuilt from approach grades (lidar
 python3 13_barrier_lines.py   # barrier points -> full-width barrier lines
 python3 14_markings.py        # lane markings from MassDOT lane data
 python3 15_surfaces.py        # road materials, curbs, sidewalks (MassDOT surface/curb/sidewalk + OSM surface)
+python3 16_trees.py           # trees from the USGS 3DEP lidar point cloud (~1.7 GB of EPT tiles, cached)
+python3 17_signs.py           # street-name signs at junctions
 python3 blender/build_track.py --name saugus "$@"   # -> out/saugus.fbx + out/texture_saugus/
 python3 blender/render_preview.py ../out/saugus.blend ../out/saugus_preview.png
 python3 20_ac_track_folder.py # AC track folder + KsEditor input

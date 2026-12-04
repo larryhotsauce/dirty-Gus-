@@ -18,11 +18,46 @@ town = gpd.read_file(WORK / "boundary.gpkg", layer="town")
 SCALE, MARGIN = 4.0, 20            # 4 m per pixel
 minx, miny, maxx, maxy = town.buffer(30).total_bounds
 W = int((maxx - minx) / SCALE) + 2 * MARGIN; H = int((maxy - miny) / SCALE) + 2 * MARGIN
-fig = plt.figure(figsize=(W / 100, H / 100), dpi=100); ax = fig.add_axes([0, 0, 1, 1]); ax.set_axis_off()
-gpd.GeoSeries([roads]).plot(ax=ax, color="white", linewidth=0)
-town.boundary.plot(ax=ax, color=(1, 1, 1, 0.35), linewidth=1)
-ax.set_xlim(minx - MARGIN * SCALE, maxx + MARGIN * SCALE); ax.set_ylim(miny - MARGIN * SCALE, maxy + MARGIN * SCALE)
-fig.savefig(dst / "map.png", transparent=True); plt.close(fig)
+import math
+from shapely.ops import linemerge
+cl = gpd.read_file(WORK / "roads.gpkg", layer="centerlines")
+signs_ok = cl.STREETNAME.notna() & ~cl.STREETNAME.str.startswith("RAMP")
+def pretty(n):
+    ab = {"STREET": "St", "AVENUE": "Ave", "ROAD": "Rd", "DRIVE": "Dr", "PARKWAY": "Pkwy", "HIGHWAY": "Hwy", "TURNPIKE": "Tpke",
+          "TERRACE": "Ter", "PLACE": "Pl", "LANE": "Ln", "COURT": "Ct", "CIRCLE": "Cir"}
+    w = n.split(); return " ".join([x.title() for x in w[:-1]] + [ab.get(w[-1], w[-1].title())])
+def labels(ax, min_len, rdtypes, size, every=900):
+    """street names along each street's longest run, repeated every `every` m"""
+    sub = cl[signs_ok & cl.RDTYPE.isin(rdtypes)]
+    for name, g in sub.groupby("STREETNAME"):
+        u = g.union_all(); m = u if u.geom_type == "LineString" else linemerge(u)
+        for part in getattr(m, "geoms", [m]):
+            if part.length < min_len: continue
+            for d in np.arange(part.length / 2 % every or part.length / 2, part.length, every):
+                p, q = part.interpolate(max(d - 15, 0)), part.interpolate(min(d + 15, part.length))
+                ang = math.degrees(math.atan2(q.y - p.y, q.x - p.x))
+                if ang > 90: ang -= 180
+                if ang < -90: ang += 180
+                c = part.interpolate(d)
+                ax.text(c.x, c.y, pretty(name), fontsize=size, rotation=ang, rotation_mode="anchor", ha="center", va="center",
+                        color="white", fontweight="bold", path_effects=[matplotlib.patheffects.withStroke(linewidth=2.5, foreground="black")])
+import matplotlib.patheffects
+centre = (334769, 4703349)
+def draw_map(path, scale, rdtypes, min_len, size, extra=False):
+    w = int((maxx - minx) / scale) + 2 * MARGIN; h = int((maxy - miny) / scale) + 2 * MARGIN
+    fig = plt.figure(figsize=(w / 100, h / 100), dpi=100); ax = fig.add_axes([0, 0, 1, 1]); ax.set_axis_off()
+    if extra: fig.patch.set_facecolor((0.12, 0.12, 0.12))
+    gpd.GeoSeries([roads]).plot(ax=ax, color="white" if not extra else (0.85, 0.85, 0.85), linewidth=0)
+    town.boundary.plot(ax=ax, color=(1, 1, 1, 0.35), linewidth=1)
+    labels(ax, min_len, rdtypes, size)
+    ax.plot(*centre, "o", color="#e8b84a", markersize=8 if not extra else 12, markeredgecolor="black")
+    ax.text(centre[0] + 40, centre[1] + 40, "Saugus Center (start)", color="#e8b84a", fontsize=size + 2, fontweight="bold",
+            path_effects=[matplotlib.patheffects.withStroke(linewidth=3, foreground="black")])
+    ax.set_xlim(minx - MARGIN * scale, maxx + MARGIN * scale); ax.set_ylim(miny - MARGIN * scale, maxy + MARGIN * scale)
+    fig.savefig(path, **({"facecolor": fig.get_facecolor()} if extra else {"transparent": True})); plt.close(fig)
+    return w, h
+W, H = draw_map(dst / "map.png", SCALE, [1, 2, 3, 4], 400, 7)          # in-game map: main roads named
+draw_map(OUT / "ac_track" / "saugus_street_map.png", 1.5, [1, 2, 3, 4, 5], 120, 6, extra=True)   # every street, for a 2nd screen / print
 # pixel = (AC + OFFSET) / SCALE ; AC x = E - ox, AC z = -(N - oy)
 x_off = -(minx - MARGIN * SCALE - ox)
 z_off = (maxy + MARGIN * SCALE - oy)
