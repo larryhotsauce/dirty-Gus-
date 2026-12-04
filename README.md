@@ -1,0 +1,45 @@
+# Saugus, MA for Assetto Corsa: data + build pipeline (phase 1)
+
+Fully scripted: `pipeline/run_all.sh` downloads everything from public sources and builds an FBX ready for KsEditor.
+No accounts or paid data. Coordinates: NAD83(2011) / UTM 19N (EPSG:6348), metres; the FBX is shifted to a local
+origin near the town centre (see `out/saugus_origin.txt`).
+
+## Sources
+| Data | Source | Notes |
+|---|---|---|
+| Town line | MassGIS TOWNSSURVEY_POLYM | 29.4 km², clipped data uses a 400 m buffer |
+| Terrain | MassGIS 2021 lidar bare-earth DEM (USGS QL1) | 0.5 m, NAVD88 m, 30 tiles |
+| Imagery | MassGIS 2025 orthophotos | 15 cm source, mosaicked at 0.3 m; textures baked at 0.5 m/px |
+| Roads (geometry, lanes, widths) | MassDOT Road Inventory (via MassGIS) | lanes, surface width, shoulders, medians, ramps |
+| OSM roads, buildings, land use, water | Overture Maps 2026-11-18 (OSM-derived) | OSM servers are blocked from the build box; Overture keeps OSM way ids |
+
+## Steps
+1. `01_boundary.py` town polygon, AOI, neighbouring towns
+2. `02_dem.py` lidar DEM mosaic -> `dem_05m.tif`, `dem_1m.tif`
+3. `03_ortho.py` orthophoto mosaic -> `ortho_0.3m.tif`
+4. `04_vectors.py` MassDOT roads + Overture layers
+5. `05_barriers.py` every drivable road crossing the town line, plus every Route 1 ramp -> `out/barriers.{geojson,csv}`
+6. `10_road_network.py` drivable centerlines with widths, one dissolved road-surface polygon, smoothed DEM
+7. `11_barrier_lines.py` barrier points -> barrier lines spanning the full paved width (handles divided Route 1)
+8. `pipeline/blender/build_track.py` headless Blender (bpy 5.3): 500 m chunks, road and terrain triangulated separately
+   (shared edges, no z-fighting), draped on the DEM, orthophoto UVs per chunk, jersey barriers, invisible town-line wall,
+   AC empties. `--window minx,miny,maxx,maxy` for quick test builds, `--ramps` to also block Route 1 ramps.
+
+## Object naming (Assetto Corsa)
+- `1ROAD_cXX_YY` drivable asphalt, `1GRASS_cXX_YY` terrain, `1WALL_Bnnn` jersey barriers,
+  `1WALL_TOWNLINE_nn` invisible wall along the town line (set to not render in KsEditor)
+- `AC_START_0`, `AC_PIT_0`, `AC_HOTLAP_START_0`, `AC_TIME_0_L/R` placed on Route 1 northbound
+- Every mesh is under 60k vertices (KN5 limit)
+
+## Known gaps (next phase)
+- Bridges and overpasses: lidar bare earth removes bridge decks, so Route 1 over Essex St / Main St and the
+  Route 107 river bridges currently follow the ground. Needs bridge decks from OSM `is_bridge` + MassDOT structures.
+- Route 1 NB and SB carriageways merge into one surface where the median is narrow.
+- Roads are textured with the aerial photo; asphalt shader, lane markings, kerbs still to do.
+- No 3D buildings or trees yet (Overture footprints with heights are already downloaded: 15.5k buildings).
+- Terrain is ~6.4M triangles total; will need LODs or coarser terrain away from roads for good FPS.
+
+## Needs a Windows PC with Assetto Corsa
+- KsEditor: import `saugus.fbx`, set shaders (ksPerPixel for terrain/road), hide `1WALL_TOWNLINE_*`, export KN5
+- Track folder: `surfaces.ini` defaults are fine for ROAD/GRASS/WALL; add `ui/ui_track.json`, map.png, AI line (record in-game)
+- In-game testing (scale, spawn heading, barrier collisions, FPS)

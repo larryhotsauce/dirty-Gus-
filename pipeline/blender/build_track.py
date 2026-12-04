@@ -1,0 +1,224 @@
+"""Headless Blender build of the Saugus Assetto Corsa track.
+
+Run with the bpy module (pip install bpy==5.3.0, Python 3.13) or inside Blender:
+    python3 blender/build_track.py [--window minx,miny,maxx,maxy] [--chunk 500] [--terrain-area 12] [--road-area 3]
+    blender -b -P blender/build_track.py -- [same args]
+
+Produces out/saugus.blend, out/saugus.fbx and out/texture_<name>/*.jpg.
+AC conventions used:
+  1ROAD_cX_Y   drivable asphalt (physics: ROAD)        1GRASS_cX_Y  terrain (physics: GRASS)
+  1WALL_Bnnn   jersey barriers (physics: WALL)      1WALL_TOWNLINE_nn  invisible wall on the town line         AC_START_0 / AC_PIT_0 / AC_HOTLAP_START_0 / AC_TIME_0_L/R
+Every mesh is kept under 65k vertices (KN5 uses 16-bit indices)."""
+import sys, os, math, argparse
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import numpy as np, geopandas as gpd, rasterio, triangle, shapely
+from shapely.geometry import box, Polygon, MultiPolygon
+from rasterio.windows import from_bounds
+from rasterio.enums import Resampling
+import bpy
+from config import WORK, OUT
+
+argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:]
+ap = argparse.ArgumentParser()
+ap.add_argument("--window", help="minx,miny,maxx,maxy in EPSG:6348 metres (test builds)")
+ap.add_argument("--chunk", type=float, default=500)
+ap.add_argument("--terrain-area", type=float, default=12.0, help="max triangle area m2 for terrain")
+ap.add_argument("--road-area", type=float, default=3.0, help="max triangle area m2 for road surface")
+ap.add_argument("--tex-res", type=float, default=0.5, help="orthophoto texture metres/pixel")
+ap.add_argument("--ramps", action="store_true", help="also place barriers on Route 1 ramps")
+ap.add_argument("--name", default="saugus")
+a = ap.parse_args(argv)
+MAXV = 60000
+
+# ---------- data ----------
+town = gpd.read_file(WORK / "boundary.gpkg", layer="town").geometry.iloc[0]
+aoi = gpd.read_file(WORK / "boundary.gpkg", layer="aoi").geometry.iloc[0]
+roads = gpd.read_file(WORK / "roads.gpkg", layer="road_area").geometry.iloc[0]
+dem = rasterio.open(WORK / "dem_smooth_1m.tif")
+Z = dem.read(1); inv = ~dem.transform
+ortho_path = sorted(WORK.glob("ortho_*m.tif"))[0]
+ortho = rasterio.open(ortho_path)
+ext = aoi if not a.window else aoi.intersection(box(*map(float, a.window.split(","))))
+ORIGIN = np.round(np.array(town.centroid.coords[0]) / 100) * 100   # local origin (AC wants coords near 0)
+
+def zat(x, y):
+    """bilinear DEM sample"""
+    c, r = inv * (np.asarray(x), np.asarray(y))
+    c = np.clip(c - 0.5, 0, Z.shape[1] - 2); r = np.clip(r - 0.5, 0, Z.shape[0] - 2)
+    c0 = np.floor(c).astype(int); r0 = np.floor(r).astype(int); fc = c - c0; fr = r - r0
+    return (Z[r0, c0] * (1 - fc) * (1 - fr) + Z[r0, c0 + 1] * fc * (1 - fr) +
+            Z[r0 + 1, c0] * (1 - fc) * fr + Z[r0 + 1, c0 + 1] * fc * fr)
+
+def pslg(geom, seg_len):
+    """polygon(s) -> triangle PSLG dict with densified rings and hole markers"""
+    V, S, H = [], [], []
+    polys = [geom] if isinstance(geom, Polygon) else [g for g in getattr(geom, "geoms", []) if isinstance(g, Polygon)]
+    for p in polys:
+        if p.area < 1: continue
+        p = shapely.segmentize(p, seg_len)
+        for k, ring in enumerate([p.exterior, *p.interiors]):
+            pts = np.asarray(ring.coords)[:-1]
+            if len(pts) < 3: continue
+            n0 = len(V); V.extend(pts.tolist())
+            S.extend([[n0 + i, n0 + (i + 1) % len(pts)] for i in range(len(pts))])
+            if k > 0: H.append(Polygon(ring).representative_point().coords[0])
+    if not V: return None
+    d = {"vertices": np.array(V), "segments": np.array(S)}
+    if H: d["holes"] = np.array(H)
+    return d
+
+def tri(geom, max_area, seg_len):
+    d = pslg(geom, seg_len)
+    if d is None: return None, None
+    t = triangle.triangulate(d, f"pq28a{max_area}")
+    return t["vertices"], t["triangles"]
+
+def chunk_texture(name, bounds):
+    """crop orthophoto for this chunk -> out/texture/<name>.jpg ; returns path, uv bounds"""
+    from rasterio.warp import transform_bounds
+    tdir = OUT / f"texture_{a.name}"; tdir.mkdir(exist_ok=True)
+    w = from_bounds(*bounds, ortho.transform)
+    px = int(round((bounds[2] - bounds[0]) / a.tex_res)); py = int(round((bounds[3] - bounds[1]) / a.tex_res))
+    img = ortho.read([1, 2, 3], window=w, out_shape=(3, py, px), boundless=True, fill_value=0, resampling=Resampling.average)
+    from PIL import Image
+    p = tdir / f"{name}.jpg"
+    Image.fromarray(np.moveaxis(img, 0, -1)).save(p, quality=88)
+    return p
+
+def make_mesh(name, V2, T, bounds, mat):
+    z = zat(V2[:, 0], V2[:, 1])
+    co = np.column_stack([V2 - ORIGIN, z])
+    me = bpy.data.meshes.new(name)
+    me.from_pydata(co.tolist(), [], T.tolist())
+    uv = me.uv_layers.new(name="UVMap")
+    u = (V2[:, 0] - bounds[0]) / (bounds[2] - bounds[0]); v = (V2[:, 1] - bounds[1]) / (bounds[3] - bounds[1])
+    loop_v = np.empty(len(me.loops), dtype=int); me.loops.foreach_get("vertex_index", loop_v)
+    uv.data.foreach_set("uv", np.column_stack([u[loop_v], v[loop_v]]).ravel())
+    me.materials.append(mat)
+    me.validate(); me.update()
+    ob = bpy.data.objects.new(name, me); bpy.context.collection.objects.link(ob)
+    return ob
+
+def material(name, img_path=None, color=(0.3, 0.3, 0.3, 1)):
+    m = bpy.data.materials.new(name); m.use_nodes = True
+    bsdf = m.node_tree.nodes["Principled BSDF"]
+    bsdf.inputs["Roughness"].default_value = 0.9
+    if img_path:
+        tex = m.node_tree.nodes.new("ShaderNodeTexImage")
+        tex.image = bpy.data.images.load(str(img_path))
+        m.node_tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    else:
+        bsdf.inputs["Base Color"].default_value = color
+    return m
+
+# ---------- build ----------
+bpy.ops.wm.read_factory_settings(use_empty=True)
+minx, miny, maxx, maxy = ext.bounds
+C = a.chunk
+nx, ny = math.ceil((maxx - minx) / C), math.ceil((maxy - miny) / C)
+stats = {"road_obj": 0, "grass_obj": 0, "verts": 0, "tris": 0}
+for i in range(nx):
+    for j in range(ny):
+        b = (minx + i * C, miny + j * C, min(minx + (i + 1) * C, maxx), min(miny + (j + 1) * C, maxy))
+        cell = box(*b).intersection(ext)
+        if cell.is_empty or cell.area < 10: continue
+        tag = f"c{i:02d}_{j:02d}"
+        tex = chunk_texture(f"ortho_{tag}", b)
+        mat = material(f"ortho_{tag}", tex)
+        rd = cell.intersection(roads)
+        gr = cell.difference(roads)
+        for kind, geom, area, seg in (("1ROAD", rd, a.road_area, 2.0), ("1GRASS", gr, a.terrain_area, 2.0)):
+            if geom.is_empty: continue
+            V2, T = tri(geom, area, seg)
+            if V2 is None or len(T) == 0: continue
+            # split if over the KN5 vertex limit
+            parts = [(V2, T)]
+            if len(V2) > MAXV:
+                k = math.ceil(len(V2) / MAXV) + 1
+                cen = V2[T].mean(axis=1)
+                order = np.argsort(cen[:, 0] if (b[2] - b[0]) >= (b[3] - b[1]) else cen[:, 1])
+                parts = []
+                for sl in np.array_split(order, k):
+                    used, inv_idx = np.unique(T[sl], return_inverse=True)
+                    parts.append((V2[used], inv_idx.reshape(-1, 3)))
+            for n, (pv, pt) in enumerate(parts):
+                nm = f"{kind}_{tag}" + (f"_{n}" if len(parts) > 1 else "")
+                make_mesh(nm, pv, pt, b, mat)
+                stats["road_obj" if kind == "1ROAD" else "grass_obj"] += 1
+                stats["verts"] += len(pv); stats["tris"] += len(pt)
+
+# ---------- jersey barriers ----------
+# one row of 3 m precast sections along each barrier line (work/barriers.gpkg:lines, from 11_barrier_lines.py)
+prof = [(-0.30, 0), (0.30, 0), (0.30, 0.08), (0.10, 0.33), (0.075, 0.81), (-0.075, 0.81), (-0.10, 0.33), (-0.30, 0.08)]
+lines = gpd.read_file(WORK / "barriers.gpkg", layer="lines")
+bm = lines if a.ramps else lines[lines.kind == "town_line"]
+bm = bm[bm.geometry.intersects(ext)]
+wall_mat = material("jersey_concrete", color=(0.75, 0.74, 0.70, 1))
+SEG = 3.0
+for _, r in bm.iterrows():
+    (x0, y0), (x1, y1) = r.geometry.coords[0], r.geometry.coords[-1]
+    L = math.hypot(x1 - x0, y1 - y0); along = np.array([(x1 - x0) / L, (y1 - y0) / L]); nrm = np.array([-along[1], along[0]])
+    n = max(1, math.ceil(L / SEG)); start = np.array([x0, y0]) + along * (L - n * SEG) / 2
+    verts, faces = [], []
+    for s in range(n):
+        a0 = start + along * (s * SEG + 0.02); a1 = start + along * ((s + 1) * SEG - 0.02)
+        base = len(verts)
+        for end in (a0, a1):
+            zg = float(zat(end[0], end[1])) - 0.05          # sink 5 cm so no gap on cambered roads
+            for (t, h) in prof:
+                q = end + nrm * t
+                verts.append((q[0] - ORIGIN[0], q[1] - ORIGIN[1], zg + h))
+        m = len(prof)
+        for k in range(m):
+            faces.append((base + k, base + (k + 1) % m, base + m + (k + 1) % m, base + m + k))
+        faces.append(tuple(base + k for k in range(m))[::-1]); faces.append(tuple(base + m + k for k in range(m)))
+    me = bpy.data.meshes.new(f"1WALL_{r.id}"); me.from_pydata(verts, [], faces); me.materials.append(wall_mat); me.update()
+    ob = bpy.data.objects.new(f"1WALL_{r.id}", me); bpy.context.collection.objects.link(ob)
+
+# ---------- invisible perimeter wall on the town line ----------
+# keeps cars from driving across grass/lots out of town. Mark these objects not renderable in KsEditor.
+ring = shapely.segmentize(max(getattr(town, "geoms", [town]), key=lambda g: g.area).exterior, 4.0).intersection(ext)
+inv_mat = material("invisible_wall", color=(1, 0, 1, 1))
+parts = [g for g in getattr(ring, "geoms", [ring]) if g.length > 0]
+wn = 0
+for g in parts:
+    co = np.asarray(g.coords)
+    for k0 in range(0, len(co) - 1, 4000):
+        c = co[k0:k0 + 4001]
+        zg = zat(c[:, 0], c[:, 1])
+        verts = [(x - ORIGIN[0], y - ORIGIN[1], z - 2.0) for (x, y), z in zip(c, zg)] + \
+                [(x - ORIGIN[0], y - ORIGIN[1], z + 6.0) for (x, y), z in zip(c, zg)]
+        n = len(c)
+        faces = [(i, i + 1, n + i + 1, n + i) for i in range(n - 1)]
+        wn += 1
+        me = bpy.data.meshes.new(f"1WALL_TOWNLINE_{wn:02d}"); me.from_pydata(verts, [], faces); me.materials.append(inv_mat); me.update()
+        ob = bpy.data.objects.new(me.name, me); bpy.context.collection.objects.link(ob)
+        ob.hide_render = True
+
+# ---------- AC spawn / timing empties ----------
+# start on Route 1 northbound near the middle of town; AC empties point along local -Y in Blender => rotate to heading
+cl = gpd.read_file(WORK / "roads.gpkg", layer="centerlines")
+r1 = cl[cl.is_route1 & ~cl.is_ramp & (cl.ROUTE_DIRE == "NB")]
+r1 = r1[r1.geometry.within(ext)] if len(r1[r1.geometry.within(ext)]) else cl[cl.geometry.within(ext)]
+seg = r1.loc[r1.length.idxmax()].geometry
+def empty(name, d, side=0.0):
+    p = seg.interpolate(d); q = seg.interpolate(min(d + 2, seg.length))
+    hd = math.atan2(q.x - p.x, q.y - p.y)
+    off = np.array([math.cos(hd), -math.sin(hd)]) * side
+    x, y = p.x + off[0], p.y + off[1]
+    e = bpy.data.objects.new(name, None); bpy.context.collection.objects.link(e)
+    e.location = (x - ORIGIN[0], y - ORIGIN[1], float(zat(x, y)) + 0.5)
+    e.rotation_euler = (math.radians(90), 0, -hd)   # FBX export maps Blender Z-up to AC Y-up
+mid = seg.length / 2
+empty("AC_START_0", mid); empty("AC_PIT_0", mid - 10); empty("AC_HOTLAP_START_0", mid - 40)
+empty("AC_TIME_0_L", mid + 30, -8); empty("AC_TIME_0_R", mid + 30, 8)
+
+OUT.mkdir(exist_ok=True)
+blend = OUT / f"{a.name}.blend"; fbx = OUT / f"{a.name}.fbx"
+bpy.ops.wm.save_as_mainfile(filepath=str(blend), compress=True)
+bpy.ops.export_scene.fbx(filepath=str(fbx), use_selection=False, apply_unit_scale=True, apply_scale_options="FBX_SCALE_ALL",
+                         axis_forward="-Z", axis_up="Y", path_mode="RELATIVE", embed_textures=False, mesh_smooth_type="FACE")
+with open(OUT / f"{a.name}_origin.txt", "w") as f:
+    f.write(f"EPSG:6348 origin of local coordinates: {ORIGIN[0]:.1f} {ORIGIN[1]:.1f}\n")
+print("chunks", nx * ny, stats, "barriers", len(bm), "->", fbx)
